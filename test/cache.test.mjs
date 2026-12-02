@@ -21,7 +21,7 @@ describe('KV cache service: request arithmetic', () => {
     assert.ok(Math.abs(kvGiB(base) - 0.9765625) < 1e-9);
   });
   test('reload time is KV bytes divided by tier bandwidth', () => {
-    assert.ok(Math.abs(reloadMs(base) - 19.53125) < 1e-6);
+    assert.ok(Math.abs(reloadMs(base) - 20.97152) < 1e-6);
     assert.ok(reloadMs({ ...base, tierGBs: 7 }) > reloadMs(base));
     assert.ok(reloadMs({ ...base, kvKiB: 320 }) > reloadMs(base));
   });
@@ -54,6 +54,11 @@ describe('KV cache service: shared vs private', () => {
 });
 
 describe('KV cache service: what a hit is worth', () => {
+  test('the chapter example stays unit-consistent: about 150 ms shared TTFT and 143 GPU-hours saved', () => {
+    assert.ok(Math.abs(ttftLocalMs(base) - 602.097152) < 1e-6);
+    assert.ok(Math.abs(ttftSharedMs(base) - 150.1105493) < 1e-6);
+    assert.ok(Math.abs(gpuHoursSavedPerMillion(base, base.reuse) - 143.48781037) < 1e-6);
+  });
   test('saved GPU time scales linearly with the hit rate', () => {
     const full = gpuHoursSavedPerMillion(base, 1);
     const half = gpuHoursSavedPerMillion(base, 0.5);

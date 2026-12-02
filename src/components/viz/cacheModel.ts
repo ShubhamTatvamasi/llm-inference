@@ -18,8 +18,9 @@ export const prefillMs = (i: CacheInputs) => (i.promptTokens / i.prefillTps) * 1
 /** KV bytes for the prefix, GiB. */
 export const kvGiB = (i: CacheInputs) => (i.promptTokens * i.kvKiB) / (1024 * 1024);
 
-/** Time to move the prefix from the cache tier to HBM, ms. Excludes lookup and setup. */
-export const reloadMs = (i: CacheInputs) => (kvGiB(i) / i.tierGBs) * 1000;
+/** Time to move the prefix from the cache tier to HBM, ms. Excludes lookup and setup.
+    Convert binary GiB to bytes because tier bandwidth is decimal GB/s. */
+export const reloadMs = (i: CacheInputs) => ((kvGiB(i) * 1024 ** 3) / (i.tierGBs * 1e9)) * 1000;
 
 /** Hit rate when the cache is private to each replica and routing is uniform: reuse / R. */
 export const localHit = (i: CacheInputs) => i.reuse / Math.max(1, i.replicas);

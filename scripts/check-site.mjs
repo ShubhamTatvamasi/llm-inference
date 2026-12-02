@@ -5,6 +5,7 @@
      - #anchors that are not on the target page (chapter cross-links, the search index)
      - duplicate ids on a page (an anchor would land on the wrong one)
      - pages without exactly one <h1>, a <title> or a meta description
+     - table headers without an explicit row/column scope
      - missing social-card images (og:image / twitter:image), which live in <meta content="…">
    No dependencies: plain Node. */
 import fs from 'node:fs';
@@ -52,6 +53,9 @@ for (const [file, { markup, ids }] of pages) {
     if (!t.pathname.startsWith(BASE)) continue;
     const rel = decodeURIComponent(t.pathname.slice(BASE.length)).replace(/^\/+/, '');
     if (rel && !fs.existsSync(path.join(dist, rel))) report(file, `broken og/twitter:image "${m[1]}" (no ${rel})`);
+  }
+  for (const m of markup.matchAll(/<th\b([^>]*)>/g)) {
+    if (!/\bscope="(?:row|col)"/.test(m[1])) report(file, 'table header missing scope="row" or scope="col"');
   }
   const h1 = (markup.match(/<h1[\s>]/g) ?? []).length;
   if (h1 !== 1) report(file, `expected exactly one <h1>, found ${h1}`);

@@ -49,8 +49,8 @@ const data = {
         <span class="rv-lv" data-lv></span>
         <span class="rv-count" data-count></span>
       </header>
-      <h2 class="rv-q" data-q></h2>
-      <div class="rv-ans" data-ans hidden></div>
+      <h2 class="rv-q" data-q tabindex="-1"></h2>
+      <div class="rv-ans" data-ans tabindex="-1" hidden></div>
       <div class="rv-actions" data-front>
         <button class="btn primary rv-big" type="button" data-show>Show answer <kbd>Space</kbd></button>
         <button class="btn rv-big" type="button" data-skip title="Put this card at the end of the session">Skip</button>
@@ -147,18 +147,18 @@ const data = {
       $('[data-st="learning"]').textContent = String(learning); $('[data-st="known"]').textContent = String(known);
       return { due, fresh, size: d.length };
     };
-    const build = () => {
+    const build = (focusQuestion = true) => {
       const t = today(); const d = deck();
       const due = d.filter((c) => prog[c.i] && prog[c.i].d <= t).sort((a, b) => prog[a.i].d - prog[b.i].d);
       const fresh = d.filter((c) => !prog[c.i]);
       queue = [...due, ...fresh].slice(0, SESSION);
       done = 0; total = queue.length; tracked = false;
-      next();
+      next(focusQuestion);
     };
     const fmtIv = (days: number) => (days <= 0 ? 'in a few cards' : days === 1 ? 'tomorrow' : days < 14 ? `in ${days} days` : `in ${Math.round(days / 7)} weeks`);
     const nextBox = (b: number, g: number) => (g === 0 ? 0 : g === 1 ? Math.max(1, b) : Math.min(INTERVAL.length - 1, b + (g === 2 ? 1 : 2)));
 
-    function next() {
+    function next(focusQuestion = true) {
       const st = stats();
       cur = queue[0]; shown = false;
       $('[data-prog]').style.width = `${total ? (done / total) * 100 : 0}%`;
@@ -185,6 +185,7 @@ const data = {
       $('[data-ans]').hidden = true; $('[data-ans]').innerHTML = '';
       $('[data-front]').hidden = false; $('[data-back]').hidden = true;
       void answer(cur).catch(() => {}); // warm the answer while the reader thinks
+      if (focusQuestion) $('[data-q]').focus({ preventScroll: true });
     }
     async function show() {
       if (!cur || shown) return;
@@ -195,7 +196,7 @@ const data = {
       root.querySelectorAll<HTMLElement>('[data-iv]').forEach((el) => { el.textContent = fmtIv(INTERVAL[nextBox(b, Number(el.dataset.iv))]); });
       try { const html = await answer(card); if (cur === card) box.innerHTML = html; }
       catch { pages.delete(card.c); if (cur === card) box.innerHTML = `<p>The answer could not be loaded. <a href="${chOf.get(card.c)!.u}#${card.i}">Open it in the chapter →</a></p>`; }
-      $<HTMLElement>('[data-grade="2"]').focus({ preventScroll: true });
+      if (cur === card) box.focus({ preventScroll: true });
     }
     function grade(g: number) {
       if (!cur || !shown) return;
@@ -206,7 +207,6 @@ const data = {
       if (g === 0) queue.splice(Math.min(3, queue.length), 0, card); // see it again in a few cards
       else done++;
       next();
-      $<HTMLElement>('[data-show]').focus({ preventScroll: true });
     }
     function skip() { if (!cur || queue.length < 2) return; queue.push(queue.shift()!); next(); }
 
@@ -216,7 +216,7 @@ const data = {
     $('[data-show]').addEventListener('click', show);
     $('[data-skip]').addEventListener('click', skip);
     root.querySelectorAll<HTMLElement>('[data-grade]').forEach((b) => b.addEventListener('click', () => grade(Number(b.dataset.grade))));
-    $('[data-again]').addEventListener('click', build);
+    $('[data-again]').addEventListener('click', () => build());
     $('[data-reset]').addEventListener('click', () => {
       if (!Object.keys(prog).length || !confirm('Forget review progress for all cards in this browser?')) return;
       prog = {}; save(); build();
@@ -228,7 +228,7 @@ const data = {
       if ((e.key === ' ' || e.key === 'Enter') && !shown && cur && !(el instanceof HTMLButtonElement) && !(el instanceof HTMLAnchorElement)) { e.preventDefault(); void show(); }
       else if (shown && e.key >= '1' && e.key <= '4') { e.preventDefault(); grade(Number(e.key) - 1); }
     });
-    build();
+    build(false);
   </script>
 
   <style>

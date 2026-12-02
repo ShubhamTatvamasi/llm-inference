@@ -33,7 +33,7 @@ Local prefix caching answers “is this prefix in *my* HBM?” A service answers
 
 Every system in this chapter separates a small, fast **control plane** from a bulk **data plane**. Confusing the two is the usual source of disappointment.
 
-| | Control plane | Data plane |
+| Aspect | Control plane | Data plane |
 |---|---|---|
 | **Job** | Find a block, decide placement, enforce quotas and pinning | Move bytes between HBM, host memory, disk and peers |
 | **Unit** | A chained block or page hash, sequence id, tenant, model version | A KV chunk, typically 16–512 tokens or one page |
@@ -95,7 +95,7 @@ t_{\text{eff}} = (1-h)\,t_{\text{prefill}} + h\,(t_{\text{lookup}} + t_{\text{re
 t_{\text{reload}} \approx \frac{\text{prefix tokens} \times \text{KV bytes/token}}{\text{effective tier bandwidth}}
 $$
 
-For an 8K-token Llama 3.1 8B prefix, the KV is about 1 GiB. At 50 GB/s that is roughly 20 ms, against roughly 670 ms to prefill it at 12k tokens/s. At 8 replicas, the private cache keeps 10% of the reuse and the shared pool keeps 80%: about **602 ms vs 149 ms** of effective TTFT. The net GPU time saved is about **144 GPU-hours per million requests**.
+For an 8K-token Llama 3.1 8B prefix, the KV is about 1 GiB. At 50 GB/s that is roughly 21 ms, against roughly 670 ms to prefill it at 12k tokens/s. At 8 replicas, the private cache keeps 10% of the reuse and the shared pool keeps 80%: about **602 ms vs 150 ms** of effective TTFT. The net GPU time saved is about **143 GPU-hours per million requests**.
 
 <Viz title="Private vs shared cache at N replicas" label="Calculator">
   <CacheServiceEcon />

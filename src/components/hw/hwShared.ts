@@ -2,7 +2,7 @@
    and an adapter that lets the Lab's performance model run on any catalog entry. */
 import { s } from '../../lib/viz';
 import type { GPU } from '../../data/hardware';
-import type { Accel, Group } from '../../data/accelType';
+import { placement, type Accel, type Group } from '../../data/accelType';
 
 /** Colour follows the vendor group; shape is the second encoding so identity never rests on colour alone. */
 export const G_COLOR: Record<Group, string> = {
@@ -44,12 +44,22 @@ export const priceStr = (p: [number, number] | null | undefined) =>
   !p ? '—' : p[0] === p[1] ? `$${p[0].toFixed(2)}` : `$${p[0].toFixed(2)}–${p[1].toFixed(2)}`;
 export const host = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } };
 
-/** Adapter: catalog entry → the GPU shape used by the Lab's first-order model. */
-export function toGPU(a: Accel): GPU {
+/** Per-direction PCIe bandwidth for groups that outgrow the catalog entry's scale-up domain. */
+function pcieGBs(a: Accel) {
+  if (/^PCIe/i.test(a.link?.name ?? '') && a.link?.GBs) return a.link.GBs;
+  const generation = /^Gen(\d)/i.exec(a.pcie ?? '')?.[1];
+  return ({ '3': 16, '4': 32, '5': 64, '6': 128 } as Record<string, number>)[generation ?? ''] ?? 32;
+}
+
+/** Adapter: catalog entry + placement → the GPU shape used by the Lab's first-order model. */
+export function toGPU(a: Accel, tp = 1): GPU {
   const mid = a.price ? (a.price[0] + a.price[1]) / 2 : 0;
+  const place = placement(a, tp);
+  const usePcie = place === 'pcie' || place === 'multi-node';
   return {
     id: a.id, name: a.name, memGB: a.memGB, bwTBs: a.bwTBs, bf16TF: a.bf16 ?? a.fp8 ?? 0,
     fp8TF: a.fp8 ?? null, fp4TF: a.fp4 ?? null, int8TOPS: a.int8 ?? null,
-    linkGBs: a.link?.GBs ?? 32, sms: a.cores ?? 0, l2MB: a.sramMB ?? 0, smemKB: 0, pricePerHr: mid,
+    linkGBs: usePcie ? pcieGBs(a) : (a.link?.GBs ?? 32), linkBidirectional: place === 'fabric',
+    sms: a.cores ?? 0, l2MB: a.sramMB ?? 0, smemKB: 0, pricePerHr: mid,
   };
 }

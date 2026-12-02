@@ -6,14 +6,14 @@ interface Props { current?: string }
 const { current } = Astro.props;
 ---
 <div class="nav-scrim" data-nav-close></div>
-<nav class="sidebar" aria-label="Chapters">
+<nav class="sidebar" id="chapter-nav" aria-label="Chapters">
   <div class="sb-inner">
     <a class={`sb-home ${!current ? 'on' : ''}`} href={u()}>
       <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 9.5 10 3.5l7 6V16a1 1 0 0 1-1 1h-3.5v-4.5h-5V17H4a1 1 0 0 1-1-1Z"/></svg>
       The full lifecycle
     </a>
     <div class="sb-tools" aria-label="Tools">
-      {tools.map((t) => <a href={u(`${t.slug}/`)} class={current === t.slug ? 'on' : ''} data-review-link={t.slug === 'review' ? '' : undefined}><Fragment set:html={toolSvg(t)} />{t.label}{' '}{t.slug === 'review' && <span class="nav-badge" data-due-badge aria-hidden="true" hidden></span>}</a>)}
+      {tools.map((t) => <a href={u(`${t.slug}/`)} class={current === t.slug ? 'on' : ''} aria-current={current === t.slug ? 'page' : undefined} data-review-link={t.slug === 'review' ? '' : undefined}><Fragment set:html={toolSvg(t)} />{t.label}{' '}{t.slug === 'review' && <span class="nav-badge" data-due-badge aria-hidden="true" hidden></span>}</a>)}
     </div>
     <div class="sb-progress"><div class="sb-pbar"><i data-progress-fill></i></div><span data-progress-text>0 / {chapters.length} explored</span></div>
     {parts.map((p) => (
@@ -86,5 +86,9 @@ const { current } = Astro.props;
     :global(body.nav-open) .sidebar { transform: none; }
     :global(body.nav-open) .nav-scrim { display: block; position: fixed; inset: 0; z-index: 65; background: rgba(4,6,12,0.55); backdrop-filter: blur(3px); }
     :global(.nav-toggle) { display: grid !important; }
+  }
+  @media (max-width: 960px) and (scripting: none) {
+    .sidebar { position: static; transform: none; width: auto; height: auto; max-height: none; border-right: 0; border-bottom: 1px solid var(--border); box-shadow: none; }
+    .nav-scrim { display: none !important; }
   }
 </style>

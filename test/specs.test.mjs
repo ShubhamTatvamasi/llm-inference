@@ -5,11 +5,13 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { GPUS, getGPU } from '../src/data/gpus.ts';
-import { MODELS, getModel, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
+import { MODELS, contextError, getModel, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
 import { ACCELS } from '../src/data/accelerators.ts';
 import { decodeCeiling, priceMid } from '../src/data/accelType.ts';
-import { peakFlops, touchedWeightBytes, evaluate, memory, decodeStep } from '../src/components/lab/labModel.ts';
-import { plan } from '../src/components/viz/capacityModel.ts';
+import { peakFlops, touchedWeightBytes, evaluate, memory, decodeStep, linkPerDir } from '../src/components/lab/labModel.ts';
+import { summarize } from '../src/components/lab/labCoach.ts';
+import { toGPU } from '../src/components/hw/hwShared.ts';
+import { plan, stepTime } from '../src/components/viz/capacityModel.ts';
 
 const llama8b = getModel('llama3-8b');
 const llama2 = getModel('llama2-7b');
@@ -78,6 +80,9 @@ describe('precision → tensor-core peak (peakFlops)', () => {
   test('4-bit weights use FP4 tensor cores where available (B200)', () => {
     assert.equal(peakFlops(getGPU('b200'), 0.5), getGPU('b200').fp4TF * 1e12);
   });
+  test('4-bit weights without FP4 or FP8 fall back to BF16, not INT8 (A100)', () => {
+    assert.equal(peakFlops(getGPU('a100'), 0.5), getGPU('a100').bf16TF * 1e12);
+  });
 });
 
 describe('decode step', () => {
@@ -123,9 +128,26 @@ describe('evaluate (end to end)', () => {
     const b64 = evaluate({ model: llama8b, gpu: h100, tp: 1, wBytes: 2, kvBytes: 2, prompt: 2048, output: 512, batch: 64 });
     assert.ok(b64.total > b1.total);
   });
+  test('prefill-heavy throughput follows the full request cycle without a 95% cap', () => {
+    const input = { model: llama8b, gpu: h100, tp: 1, wBytes: 2, kvBytes: 2, prompt: 8192, output: 16, batch: 48 };
+    const r = evaluate(input);
+    const cycle = (input.output * r.step) / input.batch + r.pf.tCompute;
+    assert.ok(r.pfShare > 0.95, `expected prefill-heavy setup, got ${r.pfShare}`);
+    assert.ok(Math.abs(r.total - input.output / cycle) < 1e-9);
+    assert.ok(Math.abs(r.reqPerS - 1 / cycle) < 1e-12);
+    assert.ok(Math.abs(r.tpot - input.batch * cycle / input.output) < 1e-12);
+    assert.ok(Math.abs(r.total - r.perUser * input.batch) < 1e-9);
+  });
 });
 
 describe('capacity planning', () => {
+  test('uses the Lab decode arithmetic, including tensor-parallel activation traffic', () => {
+    const input = { model: llama8b, gpu: h100, tp: 8, wBytes: 2, kvBytes: 2, prompt: 2048, output: 512, batch: 64 };
+    const lab = decodeStep(input);
+    const capacity = stepTime(input.model, input.gpu, input.tp, input.wBytes, input.kvBytes, input.batch, input.prompt + input.output / 2);
+    assert.ok(Math.abs(capacity - lab.step) < 1e-12, `capacity ${capacity} != Lab ${lab.step}`);
+    assert.ok(lab.tComm > 2 * input.model.layers * 12e-6 * Math.log2(input.tp), 'test must exercise the bandwidth term');
+  });
   test('produces a deployment with at least the requested GPUs and a sane TPOT', () => {
     const p = plan({ model: getModel('llama3-70b'), gpu: h100, tp: 2, wBytes: 1, kvBytes: 1, prompt: 3000, output: 500, rps: 1, tpotSlo: 200, ttftSlo: 10, util: 0.7 });
     assert.ok(p.gpus >= 2 && Math.abs(p.gpus % 2) < 1e-9);
@@ -135,6 +157,27 @@ describe('capacity planning', () => {
     const low = plan({ model: getModel('llama3-70b'), gpu: h100, tp: 2, wBytes: 1, kvBytes: 1, prompt: 3000, output: 500, rps: 0.1, tpotSlo: 200, ttftSlo: 10, util: 0.7 });
     const high = plan({ model: getModel('llama3-70b'), gpu: h100, tp: 2, wBytes: 1, kvBytes: 1, prompt: 3000, output: 500, rps: 50, tpotSlo: 200, ttftSlo: 10, util: 0.7 });
     assert.ok(high.gpus >= low.gpus);
+  });
+  test('zero full-length KV slots produces no fictitious batch-1 timings', () => {
+    const p = plan({ model: llama8b, gpu: getGPU('rtx4090'), tp: 1, wBytes: 2, kvBytes: 2, prompt: 32000, output: 4000, rps: 1, tpotSlo: 200, ttftSlo: 10, util: 0.7 });
+    assert.ok(p.weightsFit && p.fits);
+    assert.equal(p.maxSeqMem, 0);
+    assert.equal(p.hasSequenceCapacity, false);
+    assert.equal(p.C, 0);
+    assert.equal(p.limitedBy, 'none');
+    assert.ok(Number.isNaN(p.tpot) && Number.isNaN(p.e2e));
+  });
+  test('contexts beyond the model window are invalid, not costed', () => {
+    const p = plan({ model: llama2, gpu: h100, tp: 1, wBytes: 2, kvBytes: 2, prompt: 4000, output: 97, rps: 1, tpotSlo: 200, ttftSlo: 10, util: 0.7 });
+    assert.match(p.contextError, /4,096-token context window/);
+    assert.equal(p.hasSequenceCapacity, false);
+    assert.ok(Number.isNaN(p.tpot));
+    assert.equal(contextError(llama2, 4000, 96), null);
+  });
+  test('Lab summaries reject an output that alone exceeds the context window', () => {
+    const s = summarize({ m: 'llama2-7b', g: 'h100', tp: 1, w: 'bf16', kv: 'bf16', p: 512, o: 8192, b: 1, s: 0 });
+    assert.match(s.context, /context window/);
+    assert.equal(s.fits, false);
   });
 });
 
@@ -188,6 +231,18 @@ describe('catalog sanity', () => {
     for (const a of ACCELS) {
       if (a.price) { const m = priceMid(a); assert.ok(m != null && m > 0 && Number.isFinite(m), `${a.id} price midpoint`); }
     }
+  });
+});
+
+describe('Hardware Fit topology', () => {
+  test('leaving a two-GPU NVLink bridge falls back to per-direction PCIe bandwidth', () => {
+    const a = ACCELS.find((x) => x.id === 'a100-80gb-pcie');
+    assert.ok(a);
+    const bridged = toGPU(a, 2);
+    const pcie = toGPU(a, 4);
+    assert.equal(linkPerDir(bridged), 300e9);
+    assert.equal(linkPerDir(pcie), 32e9);
+    assert.ok(linkPerDir(pcie) < linkPerDir(bridged));
   });
 });
 

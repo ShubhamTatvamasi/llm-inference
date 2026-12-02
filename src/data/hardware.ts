@@ -64,5 +64,18 @@ export const kvBytesPerGpu = (m: Model, tp: number, bytesPerElem = 2) =>
 export const weightBytes = (m: Model, bytesPerParam = 2) => m.params * bytesPerParam;
 
 export const getModel = (id: string) => MODELS.find((m) => m.id === id)!;
+
+/** Why a workload cannot run, or null when prompt + output fits the model's context window. */
+export function contextError(m: Model, prompt: number, output: number): string | null {
+  if (!Number.isInteger(prompt) || !Number.isInteger(output) || prompt < 1 || output < 1) {
+    return 'Prompt and output must be positive whole-token counts.';
+  }
+  const total = prompt + output;
+  if (total > m.maxCtx) {
+    return `Prompt + output (${total.toLocaleString('en-US')} tokens) exceeds ${m.name}’s ${m.maxCtx.toLocaleString('en-US')}-token context window.`;
+  }
+  return null;
+}
+
 export const GB = 1e9;
 export const GiB = 1024 ** 3;

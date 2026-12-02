@@ -115,9 +115,9 @@
       count.textContent = `${list.length} of ${ACCELS.length} accelerators`;
       clear(table);
       const thead = h('thead', {}, table); const tr = h('tr', {}, thead);
-      h('th', { class: 'hwx-c', title: 'Add to comparison (up to 4)', text: 'vs' }, tr);
+      h('th', { scope: 'col', class: 'hwx-c', title: 'Add to comparison (up to 4)', text: 'vs' }, tr);
       const th = (key: string, label: string, tip: string, num = false) => {
-        const t = h('th', { class: num ? 'num' : '', 'aria-sort': st.sort === key ? (st.dir < 0 ? 'descending' : 'ascending') : 'none' }, tr);
+        const t = h('th', { scope: 'col', class: num ? 'num' : '', 'aria-sort': st.sort === key ? (st.dir < 0 ? 'descending' : 'ascending') : 'none' }, tr);
         const b = h('button', { type: 'button', title: tip, html: `${label}<i>${st.sort === key ? (st.dir < 0 ? '↓' : '↑') : ''}</i>` }, t);
         b.addEventListener('click', () => { if (st.sort === key) st.dir = -st.dir as -1 | 1; else { st.sort = key; st.dir = key === 'name' ? 1 : -1; } render(); });
       };
@@ -152,7 +152,7 @@
         }
         const open = () => { st.sel = st.sel === a.id ? null : a.id; persist(); render(); if (st.sel) detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); };
         r.addEventListener('click', open);
-        r.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+        r.addEventListener('keydown', (e) => { if (e.target === r && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open(); } });
       }
       if (!list.length) { const r = h('tr', {}, tb); h('td', { colspan: COLS.length + 3, class: 'hwx-none', text: 'Nothing matches those filters.' }, r); }
       renderDetail(); renderCompare();

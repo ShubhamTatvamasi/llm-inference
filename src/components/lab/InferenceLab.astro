@@ -166,15 +166,22 @@
     const share = h('div', { class: 'lab-foot' }, root);
     const shareBtn = h('button', { type: 'button', class: 'btn', text: 'Copy link to this setup' }, share);
     h('span', { class: 'lab-note', html: 'First-order model: 75% of peak bandwidth, 50% of peak FLOPs, 2 ms per-step overhead, 90% memory utilisation. Prefill and decode take turns on the GPU, so throughput and cost include the time spent reading prompts. Real engines differ by tens of percent, so use it for intuition and confirm with a <a href="' + chapterUrl('benchmarking') + '">benchmark</a>.' }, share);
-    shareBtn.addEventListener('click', async () => { try { await navigator.clipboard.writeText(location.href); shareBtn.textContent = 'Copied ✓'; setTimeout(() => (shareBtn.textContent = 'Copy link to this setup'), 1600); } catch {} });
+    shareBtn.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(location.href); shareBtn.textContent = 'Copied ✓'; }
+      catch { shareBtn.textContent = 'Copy failed — use the address bar'; }
+      setTimeout(() => (shareBtn.textContent = 'Copy link to this setup'), 1600);
+    });
 
     const hatchId = uniq('lh'); const hatch = hatchDefs(svgMem, hatchId, C.waste);
 
     function update(clearPreset = true) {
       if (clearPreset) { presetBtns.forEach((x) => x.classList.remove('on')); lookEl.hidden = true; }
       const model = getModel(st.m), gpu = getGPU(st.g);
-      // clamp prompt to the model's context window
-      if (st.p + st.o > model.maxCtx) { st.p = [...P_STEPS].reverse().find((x) => x + st.o <= model.maxCtx) ?? P_STEPS[0]; slP.set(P_STEPS.indexOf(st.p), false); }
+      // Clamp both sides of the workload: output alone can exceed a small context window.
+      const output = [...O_STEPS].reverse().find((x) => x + P_STEPS[0] <= model.maxCtx && x <= st.o);
+      if (output !== undefined && output !== st.o) { st.o = output; slO.set(O_STEPS.indexOf(st.o), false); }
+      const prompt = [...P_STEPS].reverse().find((x) => x + st.o <= model.maxCtx && x <= st.p);
+      if (prompt !== undefined && prompt !== st.p) { st.p = prompt; slP.set(P_STEPS.indexOf(st.p), false); }
       const sum = summarize(st);
       const { inp, r, fits, over } = sum;
       const hash: Record<string, string> = { m: st.m, g: st.g, tp: String(st.tp), w: st.w, kv: st.kv, p: String(st.p), o: String(st.o), b: String(st.b) };
@@ -195,7 +202,7 @@
       drawRoof(inp, r, fits);
       drawCurve(inp, r, fits);
       drawTime(r, fits);
-      insight.innerHTML = explain(inp, r, fits, over);
+      insight.innerHTML = explain(inp, r, fits, over, sum.context);
 
       // baseline comparison
       const bs = base ? summarize(base) : null;
@@ -432,8 +439,9 @@
     }
 
     /* ---- insight ---- */
-    function explain(inp: LabIn, r: ReturnType<typeof evaluate>, fits: boolean, over: boolean) {
+    function explain(inp: LabIn, r: ReturnType<typeof evaluate>, fits: boolean, over: boolean, context: string | null) {
       const m = inp.model;
+      if (context) return `<b>Invalid workload.</b> ${context} Reduce the prompt or output, or choose a model with a larger context window.`;
       if (!r.mem.fits) return `<b>Does not fit.</b> ${m.name} needs ${gb(r.mem.weights)} for weights alone at ${st.w.toUpperCase()}, but ${st.tp}× ${inp.gpu.name} gives ${gb(r.mem.budget)} usable. Quantize (${learn('quantization', 'Quantization')}) or shard across more GPUs (${learn('parallelism', 'Parallelism')}).`;
       if (!fits) return `<b>Weights fit, but there is no room for even one ${tok(st.p + st.o)}-token request's KV cache.</b> Shorten the context, quantize the KV cache, or add GPUs. ${learn('kv-cache', 'KV cache')}`;
       const parts: string[] = [];

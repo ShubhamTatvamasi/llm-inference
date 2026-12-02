@@ -25,7 +25,7 @@ export function peakFlops(g: GPU, wBytes: number) {
   // 4-bit weights on a chip with FP4 tensor cores are served as W4A4 (NVFP4 / MXFP4) and get FP4 FLOPs;
   // elsewhere 4-bit is weight-only and dequantised on the fly, so the math runs at FP8 (if present) or BF16.
   // 8-bit weights use FP8 tensor cores, or INT8 (W8A8, e.g. SmoothQuant) on chips without FP8.
-  if (wBytes <= 0.5 && g.fp4TF) return g.fp4TF * 1e12;
+  if (wBytes <= 0.5) return (g.fp4TF ?? g.fp8TF ?? g.bf16TF) * 1e12;
   if (wBytes <= 1) return (g.fp8TF ?? g.int8TOPS ?? g.bf16TF) * 1e12;
   return g.bf16TF * 1e12;
 }
@@ -47,7 +47,7 @@ export function touchedWeightBytes(m: Model, wBytes: number, B: number) {
 
 /** Per-direction GPU↔GPU bandwidth. hardware.ts quotes NVLink / Infinity Fabric as both
     directions summed (H100: 900 = 450 each way) but PCIe cards per direction. */
-export const linkPerDir = (g: GPU) => (g.linkGBs > 100 ? g.linkGBs / 2 : g.linkGBs) * 1e9;
+export const linkPerDir = (g: GPU) => ((g.linkBidirectional ?? (g.linkGBs > 100)) ? g.linkGBs / 2 : g.linkGBs) * 1e9;
 
 export function decodeStep(p: LabIn, B = p.batch) {
   const { model: m, gpu: g, tp } = p;
@@ -111,12 +111,14 @@ export function evaluate(p: LabIn) {
   // streamed and a prompt's marginal cost is its FLOPs, not another full weight read.
   const pfCost = pf.tCompute;
   const cycle = (p.output * d.step) / p.batch + pfCost; // GPU-seconds per completed request
-  const pfShare = Math.min(0.95, pfCost / cycle);       // fraction of GPU time spent on prefill
-  const tpot = d.step / (1 - pfShare);
+  const pfShare = pfCost / cycle;                       // always < 1 because decode time is positive
+  // Derive directly from the request cycle. Capping pfShare would overstate throughput when
+  // prefill dominates: total = B / TPOT = output / cycle, with no artificial 95% ceiling.
+  const tpot = (p.batch * cycle) / p.output;
   const e2e = ttft + (p.output - 1) * tpot;
   const perUser = 1 / tpot;
-  const total = p.batch / tpot; // output tokens/s, prefill time included
-  const reqPerS = total / p.output;
+  const total = p.output / cycle; // output tokens/s, prefill time included
+  const reqPerS = 1 / cycle;
   const gpus = p.tp;
   const costPerM = (gpus * p.gpu.pricePerHr) / (total * 3600) * 1e6;
   return { mem, d, pf, ttft, tpot, step: d.step, pfShare, e2e, perUser, total, reqPerS, costPerM };

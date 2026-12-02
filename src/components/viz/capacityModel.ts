@@ -1,8 +1,8 @@
 /* First-order capacity model used by the capacity-planning chapter.
    Roofline-style estimates: decode reads weights + KV once per step; prefill is compute-bound.
    Efficiency factors are rough; real numbers come from load tests. */
-import { kvBytesPerToken, kvReplication, type GPU, type Model } from '../../data/hardware';
-import { peakFlops, touchedWeightBytes, attnFlopsPerCtx, BW_EFF, FLOP_EFF, STEP_OVERHEAD, MEM_UTIL, runtimeOverhead } from '../lab/labModel';
+import { contextError, kvBytesPerToken, kvReplication, type GPU, type Model } from '../../data/hardware';
+import { peakFlops, touchedWeightBytes, attnFlopsPerCtx, linkPerDir, BW_EFF, FLOP_EFF, STEP_OVERHEAD, MEM_UTIL, runtimeOverhead } from '../lab/labModel';
 
 export interface PlanIn {
   model: Model; gpu: GPU; tp: number;
@@ -28,7 +28,11 @@ export function stepTime(m: Model, g: GPU, tp: number, wBytes: number, kvBytes: 
   // MoE: the more tokens in the batch, the more distinct experts get touched (see labModel.touchedWeightBytes)
   const mem = (touchedWeightBytes(m, wBytes, B) + B * ctx * kvBytesPerToken(m, kvBytes) * kvReplication(m, tp)) / bw;
   const comp = (2 * m.activeParams * B + attnFlopsPerCtx(m) * ctx * B) / flopsTotal(g, tp, wBytes);
-  const comm = tp > 1 ? 2 * m.layers * 12e-6 * Math.log2(tp) : 0; // two all-reduces per layer
+  // Two all-reduces per layer: ring latency plus the activation bytes crossing the fabric.
+  // Keep this identical to labModel.decodeStep(); omitting the bandwidth term understates TPOT at large batches.
+  const comm = tp > 1
+    ? 2 * m.layers * (12e-6 * Math.log2(tp) + (2 * (tp - 1) / tp) * (B * m.hidden * 2) / linkPerDir(g))
+    : 0;
   return Math.max(mem, comp) + comm + STEP_OVERHEAD;
 }
 
@@ -42,34 +46,39 @@ export function prefillTime(m: Model, g: GPU, tp: number, wBytes: number, prompt
 }
 
 export function plan(p: PlanIn) {
+  const contextIssue = contextError(p.model, p.prompt, p.output);
   const memUtil = p.memUtil ?? MEM_UTIL;
   const totalMem = p.gpu.memGB * 1e9 * p.tp;
   const budget = totalMem * memUtil;
   const weights = p.model.params * p.wBytes;
   const overhead = runtimeOverhead(totalMem, p.tp);
   const kvAvail = budget - weights - overhead;
-  const fits = kvAvail > 0;
+  const weightsFit = kvAvail > 0;
+  const fits = !contextIssue && weightsFit;
   const kvTok = kvBytesPerToken(p.model, p.kvBytes) * kvReplication(p.model, p.tp); // across the TP group
   const seqTokens = p.prompt + p.output;
   const kvSeq = kvTok * seqTokens;
   const maxSeqMem = fits ? Math.floor(kvAvail / kvSeq) : 0;
+  const hasSequenceCapacity = fits && maxSeqMem >= 1;
   const avgCtx = p.prompt + p.output / 2;
   const pT = prefillTime(p.model, p.gpu, p.tp, p.wBytes, p.prompt);
 
-  // effective TPOT includes time stolen by other requests' prefills
+  // Effective TPOT includes time stolen by other requests' prefills. Derive it directly
+  // from the request cycle, just as the Lab does, without a throughput-inflating share cap.
   const evalB = (B: number) => {
     const st = stepTime(p.model, p.gpu, p.tp, p.wBytes, p.kvBytes, B, avgCtx);
-    const rpsRep = 1 / ((p.output * st) / B + pT);
-    const prefillShare = Math.min(0.95, rpsRep * pT);
-    return { st, rpsRep, tpot: st / (1 - prefillShare) };
+    const cycle = (p.output * st) / B + pT;
+    const rpsRep = 1 / cycle;
+    return { st, cycle, rpsRep, tpot: (B * cycle) / p.output };
   };
-  let C = 0, best = evalB(1);
+  const empty = { st: NaN, cycle: NaN, rpsRep: 0, tpot: NaN };
+  let C = 0, best = hasSequenceCapacity ? evalB(1) : empty;
   const lim = Math.min(maxSeqMem, 1024);
   for (let B = 1; B <= lim; B++) {
     const e = evalB(B);
     if (e.tpot * 1000 <= p.tpotSlo) { C = B; best = e; } else break;
   }
-  const limitedBy: 'memory' | 'latency' | 'none' = !fits || maxSeqMem === 0 ? 'none' : C === maxSeqMem || C === 1024 ? 'memory' : 'latency';
+  const limitedBy: 'memory' | 'latency' | 'none' = !hasSequenceCapacity ? 'none' : C === maxSeqMem || C === 1024 ? 'memory' : 'latency';
   const rpsRep = C > 0 ? best.rpsRep : 0;
   const outTokS = rpsRep * p.output;
   const replicas = rpsRep > 0 ? Math.max(1, Math.ceil(p.rps / (rpsRep * p.util))) : Infinity;
@@ -77,13 +86,14 @@ export function plan(p: PlanIn) {
   const costHr = gpus * p.gpu.pricePerHr;
   const outPerHr = p.rps * p.output * 3600;
   const costPerM = costHr / (outPerHr / 1e6);
-  const ttft = pT; // prefill emits the first token; excludes queueing
-  const e2e = ttft + (p.output - 1) * best.tpot;
+  const ttft = hasSequenceCapacity ? pT : NaN; // prefill emits the first token; excludes queueing
+  const e2e = hasSequenceCapacity ? ttft + (p.output - 1) * best.tpot : NaN;
   const inflight = p.rps * e2e; // Little's law
   return {
-    totalMem, budget, weights, overhead, kvAvail, fits, kvTok, kvSeq, maxSeqMem, pT, C,
+    totalMem, budget, weights, overhead, kvAvail, fits, weightsFit, hasSequenceCapacity, contextError: contextIssue,
+    kvTok, kvSeq, maxSeqMem, pT, C,
     step: best.st, tpot: best.tpot, rpsRep, outTokS, replicas, gpus, costHr, costPerM,
-    ttft, e2e, inflight, limitedBy, ttftOk: ttft <= p.ttftSlo,
+    ttft, e2e, inflight, limitedBy, ttftOk: hasSequenceCapacity && pT <= p.ttftSlo,
   };
 }
 

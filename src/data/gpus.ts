@@ -19,6 +19,7 @@ export interface GPU {
   int8TOPS: number | null;
   linkGBs: number;      // GPU↔GPU bandwidth per GPU, GB/s. NVLink/Infinity Fabric: both directions summed
                         // (H100 900 = 450 each way). PCIe cards: per direction. Halve NVLink for α–β maths.
+  linkBidirectional?: boolean; // explicit catalog override; absent entries use the legacy >100 GB/s heuristic
   sms: number;          // streaming multiprocessors / compute units
   l2MB: number;         // last-level on-chip cache (MI300X: 256 MB Infinity Cache; its true L2 is 4 MB per XCD)
   smemKB: number;       // on-chip shared memory (configurable L1/SMEM) per SM, KB

@@ -89,7 +89,7 @@
         ['--kv-cache-dtype', 'Store K/V in FP8: about 2× tokens in the same memory. Validate on long-context evals.', kvd === 'fp8' ? '1 B / elem' : '2 B / elem'],
         ['--enable-prefix-caching', 'Reuse KV for shared prompt prefixes (system prompts, multi-turn chat).', prefix ? 'on' : 'off'],
       ];
-      tbl.innerHTML = `<table><thead><tr><th>Flag</th><th>What it controls</th><th>Now</th></tr></thead><tbody>${rows.map((r) => `<tr><td><code>${r[0]}</code></td><td>${r[1]}</td><td class="sf-now">${r[2]}</td></tr>`).join('')}</tbody></table>`;
+      tbl.innerHTML = `<table><thead><tr><th scope="col">Flag</th><th scope="col">What it controls</th><th scope="col">Now</th></tr></thead><tbody>${rows.map((r) => `<tr><td><code>${r[0]}</code></td><td>${r[1]}</td><td class="sf-now">${r[2]}</td></tr>`).join('')}</tbody></table>`;
     }
     render();
   });

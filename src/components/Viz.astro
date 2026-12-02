@@ -13,7 +13,7 @@ const { label = 'Interactive', title, live = true } = Astro.props;
   <div class="viz-head">
     <span class="viz-label">{live && <span class="live" />}{label}</span>
     <span class="viz-title">{title}</span>
-    <button class="viz-full-btn" type="button" data-viz-full aria-label={`Expand “${title}” to full screen`} title="Full screen (Esc to close)">
+    <button class="viz-full-btn" type="button" data-viz-full aria-label={`Expand “${title}” to full screen`} aria-expanded="false" aria-controls={vizId(title)} title="Full screen (Esc to close)">
       <svg class="ic-open" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
       <svg class="ic-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/></svg>
     </button>
@@ -22,11 +22,42 @@ const { label = 'Interactive', title, live = true } = Astro.props;
   {Astro.slots.has('caption') && <figcaption class="viz-caption"><slot name="caption" /></figcaption>}
 </figure>
 <script>
-  const close = (f: Element) => { f.classList.remove('viz-full'); document.body.classList.remove('viz-full-open'); f.querySelector<HTMLElement>('[data-viz-full]')?.focus(); };
+  let expanded: HTMLElement | null = null;
+  const label = (f: HTMLElement) => f.querySelector('.viz-title')?.textContent ?? 'diagram';
+  const close = (f: HTMLElement, restoreFocus = true) => {
+    f.classList.remove('viz-full');
+    f.removeAttribute('role'); f.removeAttribute('aria-modal'); f.removeAttribute('aria-label');
+    document.body.classList.remove('viz-full-open');
+    const b = f.querySelector<HTMLButtonElement>('[data-viz-full]');
+    b?.setAttribute('aria-expanded', 'false');
+    b?.setAttribute('aria-label', `Expand “${label(f)}” to full screen`);
+    if (expanded === f) expanded = null;
+    if (restoreFocus) b?.focus();
+  };
+  const open = (f: HTMLElement) => {
+    if (expanded && expanded !== f) close(expanded, false);
+    expanded = f;
+    f.classList.add('viz-full'); f.scrollTop = 0;
+    f.setAttribute('role', 'dialog'); f.setAttribute('aria-modal', 'true'); f.setAttribute('aria-label', `${label(f)} diagram`);
+    document.body.classList.add('viz-full-open');
+    const b = f.querySelector<HTMLButtonElement>('[data-viz-full]');
+    b?.setAttribute('aria-expanded', 'true');
+    b?.setAttribute('aria-label', `Exit full screen for “${label(f)}”`);
+  };
   document.querySelectorAll<HTMLButtonElement>('[data-viz-full]').forEach((b) => b.addEventListener('click', () => {
-    const f = b.closest('.viz')!;
-    if (f.classList.contains('viz-full')) return close(f);
-    f.classList.add('viz-full'); document.body.classList.add('viz-full-open');
+    const f = b.closest<HTMLElement>('.viz')!;
+    if (f.classList.contains('viz-full')) close(f); else open(f);
   }));
-  addEventListener('keydown', (e) => { if (e.key === 'Escape') document.querySelectorAll('.viz.viz-full').forEach(close); });
+  addEventListener('keydown', (e) => {
+    if (!expanded) return;
+    if (e.key === 'Escape') { e.preventDefault(); close(expanded); return; }
+    if (e.key !== 'Tab') return;
+    // The expanded figure is modal: keep keyboard focus inside it until Esc or the close button.
+    const focusable = [...expanded.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => el.getClientRects().length && !el.closest('[hidden]'));
+    if (!focusable.length) { e.preventDefault(); return; }
+    const first = focusable[0]; const last = focusable[focusable.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !expanded.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && (document.activeElement === last || !expanded.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+  });
 </script>

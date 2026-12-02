@@ -60,7 +60,7 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
     <div class="progress" aria-hidden="true"><div class="progress-bar"></div></div>
     <header class="topbar">
       <div class="topbar-in">
-        <button class="icon-btn nav-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls={toolsMenu ? 'tools-menu' : undefined} data-nav-toggle>
+        <button class="icon-btn nav-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls={toolsMenu ? 'tools-menu' : 'chapter-nav'} data-nav-toggle>
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h14M3 10h14M3 14h14"/></svg>
         </button>
         <a class="brand" href={u()}>
@@ -78,7 +78,7 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
           ))}
         </nav>
         <div class="spacer"></div>
-        <button class="search-btn" type="button" data-palette-open aria-label="Search chapters, sections, diagrams and terms" aria-keyshortcuts="Meta+K Control+K /">
+        <button class="search-btn" type="button" data-palette-open aria-label="Search the guide…⌘K" aria-keyshortcuts="Meta+K Control+K /">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.3 3.3"/></svg>
           <span class="sb-label">Search the guide…</span>
           <kbd class="sb-kbd">⌘K</kbd>
@@ -108,6 +108,11 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
       )}
     </header>
 
+    <noscript>
+      <nav class="noscript-tools" aria-label="Tools">
+        {tools.map((t) => <a href={u(`${t.slug}/`)} aria-current={here === t.slug ? 'page' : undefined}>{t.label}</a>)}
+      </nav>
+    </noscript>
     <slot />
 
     <!-- command palette -->
@@ -155,7 +160,14 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
       };
       paintDue();
       addEventListener('storage', (e) => { if (e.key === REVIEW_KEY) paintDue(); });
-      addEventListener('pageshow', paintDue);
+      addEventListener('pageshow', () => {
+        paintDue();
+        try {
+          const saved = localStorage.getItem('tbt-theme');
+          if (saved === 'light' || saved === 'dark' || saved === 'system') themeMode = saved;
+        } catch {}
+        applyTheme(themeMode);
+      });
       addEventListener('tbt:review-saved', paintDue);
       document.addEventListener('visibilitychange', () => { if (!document.hidden) paintDue(); });
 
@@ -165,25 +177,52 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
         if (mode === 'light' || mode === 'dark') root.dataset.theme = mode; else delete root.dataset.theme;
         document.querySelectorAll<HTMLElement>('[data-theme-switch]').forEach((sw) => {
           sw.dataset.mode = mode;
-          sw.querySelectorAll<HTMLElement>('[data-theme-opt]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.themeOpt === mode)));
+          sw.querySelectorAll<HTMLElement>('[data-theme-opt]').forEach((b) => {
+            const selected = b.dataset.themeOpt === mode;
+            b.setAttribute('aria-checked', String(selected));
+            b.tabIndex = selected ? 0 : -1;
+          });
         });
         const dark = mode === 'dark' || (mode === 'system' && !matchMedia('(prefers-color-scheme: light)').matches);
         document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#06070d' : '#fbfbfd');
       };
       let themeMode = 'system';
-      try { themeMode = localStorage.getItem('tbt-theme') || 'system'; } catch {}
+      try {
+        const saved = localStorage.getItem('tbt-theme');
+        if (saved === 'light' || saved === 'dark' || saved === 'system') themeMode = saved;
+      } catch {}
       applyTheme(themeMode);
-      document.querySelectorAll<HTMLElement>('[data-theme-opt]').forEach((b) => b.addEventListener('click', () => {
-        themeMode = b.dataset.themeOpt!;
-        const go = () => { applyTheme(themeMode); try { localStorage.setItem('tbt-theme', themeMode); } catch {} };
-        const d = document as Document & { startViewTransition?: (cb: () => void) => unknown };
-        if (d.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) d.startViewTransition(go); else go();
-      }));
+      document.querySelectorAll<HTMLElement>('[data-theme-switch]').forEach((sw) => {
+        const opts = [...sw.querySelectorAll<HTMLButtonElement>('[data-theme-opt]')];
+        opts.forEach((b) => {
+          b.addEventListener('click', () => {
+            themeMode = b.dataset.themeOpt!;
+            const go = () => { applyTheme(themeMode); try { localStorage.setItem('tbt-theme', themeMode); } catch {} };
+            const d = document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<void>; updateCallbackDone: Promise<void>; finished: Promise<void> } };
+            if (d.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+              const transition = d.startViewTransition(go);
+              // Rapid switches deliberately skip the previous transition; that is not a page error.
+              transition.ready.catch(() => {}); transition.updateCallbackDone.catch(() => {}); transition.finished.catch(() => {});
+            } else go();
+          });
+          b.addEventListener('keydown', (e) => {
+            const at = opts.indexOf(b); let to = at;
+            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') to = (at + 1) % opts.length;
+            else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') to = (at - 1 + opts.length) % opts.length;
+            else if (e.key === 'Home') to = 0;
+            else if (e.key === 'End') to = opts.length - 1;
+            else return;
+            e.preventDefault(); opts[to].click(); opts[to].focus();
+          });
+        });
+      });
       matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => applyTheme(themeMode));
 
-      // keyboard: [ and ] for previous / next chapter
+      // keyboard: [ and ] for previous / next chapter, except while editing text
+      const isEditing = (target: EventTarget | null) => target instanceof HTMLElement
+        && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable);
       addEventListener('keydown', (e) => {
-        if (e.metaKey || e.ctrlKey || e.altKey || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
+        if (e.metaKey || e.ctrlKey || e.altKey || isEditing(e.target)) return;
         if (e.key === '[') document.querySelector<HTMLAnchorElement>('.pg.prev')?.click();
         if (e.key === ']') document.querySelector<HTMLAnchorElement>('.pg.next')?.click();
       });
@@ -201,20 +240,48 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
       // menu in the header on pages without a sidebar (home, 404)
       const navToggles = document.querySelectorAll<HTMLElement>('[data-nav-toggle]');
       const navMenu = document.querySelector<HTMLElement>('[data-nav-menu]');
+      const sidebar = document.querySelector<HTMLElement>('.sidebar');
+      const drawerMedia = matchMedia('(max-width: 960px)');
       const setNav = (open: boolean) => {
-        document.body.classList.toggle('nav-open', open);
-        navToggles.forEach((b) => b.setAttribute('aria-expanded', String(open)));
-        if (navMenu) navMenu.hidden = !open;
+        const wasOpen = document.body.classList.contains('nav-open');
+        const drawer = !!sidebar && drawerMedia.matches;
+        const expanded = open && (drawer || !!navMenu);
+        document.body.classList.toggle('nav-open', expanded);
+        document.body.classList.toggle('drawer-open', expanded && drawer);
+        navToggles.forEach((b) => {
+          b.setAttribute('aria-expanded', String(expanded));
+          b.setAttribute('aria-label', expanded ? 'Close navigation' : 'Open navigation');
+        });
+        if (navMenu) navMenu.hidden = !expanded;
+        if (sidebar) {
+          sidebar.inert = drawer && !expanded;
+          if (drawer && !expanded) sidebar.setAttribute('aria-hidden', 'true'); else sidebar.removeAttribute('aria-hidden');
+          if (drawer && expanded) { sidebar.setAttribute('role', 'dialog'); sidebar.setAttribute('aria-modal', 'true'); }
+          else { sidebar.removeAttribute('role'); sidebar.removeAttribute('aria-modal'); }
+        }
+        if (expanded && drawer) requestAnimationFrame(() => sidebar?.querySelector<HTMLAnchorElement>('a')?.focus());
+        else if (!expanded && wasOpen) navToggles[0]?.focus();
       };
       navToggles.forEach((b) => b.addEventListener('click', () => setNav(!document.body.classList.contains('nav-open'))));
       document.querySelectorAll('[data-nav-close]').forEach((b) => b.addEventListener('click', () => setNav(false)));
       navMenu?.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setNav(false)));
+      sidebar?.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => { if (drawerMedia.matches) setNav(false); }));
       document.addEventListener('pointerdown', (e) => {
         if (!navMenu || navMenu.hidden) return;
         if (!(e.target as Element).closest('#tools-menu, [data-nav-toggle]')) setNav(false);
       });
-      addEventListener('resize', () => { if (innerWidth > 1080) setNav(false); });
-      addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('nav-open')) { setNav(false); navToggles[0]?.focus(); } });
+      drawerMedia.addEventListener('change', () => setNav(false));
+      addEventListener('resize', () => { if (innerWidth > 1080 && navMenu) setNav(false); });
+      addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && document.body.classList.contains('nav-open')) { setNav(false); return; }
+        if (e.key !== 'Tab' || !document.body.classList.contains('drawer-open') || !sidebar) return;
+        const links = [...sidebar.querySelectorAll<HTMLAnchorElement>('a[href]')].filter((a) => a.getClientRects().length);
+        if (!links.length) return;
+        const first = links[0]; const last = links[links.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      });
+      setNav(false);
 
       // command palette: the index is one shared, cached JSON file, fetched the first time it is needed
       const pal = document.querySelector<HTMLElement>('[data-palette]')!;
@@ -253,9 +320,13 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
       };
       const open = () => {
         opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        pal.hidden = false; input.value = ''; ensure(); filter(); requestAnimationFrame(() => input.focus());
+        pal.hidden = false; document.body.classList.add('palette-open');
+        input.value = ''; ensure(); filter(); requestAnimationFrame(() => input.focus());
       };
-      const close = () => { clearTimeout(missTimer); pal.hidden = true; opener?.focus(); opener = null; };
+      const close = (restoreFocus = true) => {
+        clearTimeout(missTimer); pal.hidden = true; document.body.classList.remove('palette-open');
+        if (restoreFocus) opener?.focus(); opener = null;
+      };
       const move = (d: number) => { if (!shown.length) return; sel = (sel + d + shown.length) % shown.length; mark(); list.querySelector('.sel')?.scrollIntoView({ block: 'nearest' }); };
       document.querySelectorAll<HTMLElement>('[data-palette-open]').forEach((b) => {
         b.addEventListener('click', open);
@@ -267,12 +338,25 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
         const a = (e.target as HTMLElement).closest<HTMLElement>('[data-i]');
         if (a && Number(a.dataset.i) !== sel) { sel = Number(a.dataset.i); mark(); }
       });
-      // a result on the page you are already on only changes the hash, so close the palette ourselves
-      list.addEventListener('click', (e) => { if ((e.target as HTMLElement).closest('a')) pal.hidden = true; });
+      // A same-page result changes only the hash. Move focus to its destination instead of
+      // leaving keyboard users back in the header after the palette closes.
+      list.addEventListener('click', (e) => {
+        const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('a'); if (!a) return;
+        const url = new URL(a.href, location.href);
+        const samePage = url.origin === location.origin && url.pathname === location.pathname && url.search === location.search && !!url.hash;
+        close(!samePage);
+        if (!samePage) return;
+        setTimeout(() => {
+          const target = document.getElementById(decodeURIComponent(url.hash.slice(1))); if (!target) return;
+          if (target instanceof HTMLDetailsElement) target.open = true;
+          const focusTarget = target instanceof HTMLDetailsElement ? (target.querySelector<HTMLElement>('summary') ?? target) : target;
+          if (!focusTarget.hasAttribute('tabindex')) focusTarget.tabIndex = -1;
+          focusTarget.focus({ preventScroll: true }); target.scrollIntoView({ block: 'start' });
+        }, 0);
+      });
       addEventListener('keydown', (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); pal.hidden ? open() : close(); return; }
-        const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement;
-        if (e.key === '/' && pal.hidden && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); open(); return; }
+        if (e.key === '/' && pal.hidden && !isEditing(e.target) && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); open(); return; }
         if (pal.hidden) return;
         if (e.key === 'Escape') close();
         else if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
@@ -334,6 +418,12 @@ const analyticsCode = (import.meta.env.PUBLIC_GOATCOUNTER_CODE ?? '').trim();
       .sb-label { flex: 1; text-align: left; }
       @media (max-width: 720px) { .search-btn { min-width: 0; width: 36px; padding: 0; justify-content: center; } .sb-label, .sb-kbd { display: none; } }
 
+      body.palette-open, body.drawer-open { overflow: hidden; }
+      .noscript-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
+      .noscript-tools a { color: var(--text-dim); font-size: 0.88rem; }
+      @media (scripting: none) {
+        body [data-nav-toggle], body [data-palette-open], body [data-theme-switch], body [data-tour-start] { display: none !important; }
+      }
       .palette { position: fixed; inset: 0; z-index: 100; display: grid; place-items: start center; padding: 12vh 16px 16px; }
       .palette[hidden] { display: none; }
       .palette-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 12, 0.6); backdrop-filter: blur(6px); animation: fade 0.15s; }

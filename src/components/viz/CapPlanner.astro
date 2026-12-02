@@ -55,11 +55,26 @@
       text(svg, 10, 12, `${S.model.name} · ${S.tp} × ${S.gpu.name} per replica`, { class: 't-small t-bold' });
       text(svg, W - 10, 12, 'estimates — confirm with a load test', { 'text-anchor': 'end', class: 't-small t-faint' });
 
-      if (!r.fits) {
-        card(0, '1 · Memory', 'won’t fit', `weights ${fmt.num(r.weights / 1e9, 0)} GB`, `budget ${fmt.num(r.budget / 1e9, 0)} GB`, C.weight, true);
+      const unavailable = () => {
         for (let i = 1; i < 6; i++) card(i, ['2 · Batch', '3 · Speed', '4 · Per replica', '5 · Fleet', '6 · Cost'][i - 1], '—', '', '', C.mem);
         st.set('TTFT floor (no queue)', '—'); st.set('E2E per request', '—'); st.set('In flight (Little’s law)', '—'); st.set('GPU spend / month', '—');
+      };
+      if (r.contextError) {
+        card(0, '1 · Memory', 'invalid context', `${fmt.int(prompt + output)} tokens requested`, `model limit ${fmt.int(S.model.maxCtx)}`, C.weight, true);
+        unavailable();
+        say(`<b>${r.contextError}</b> Reduce the prompt or output, or choose a model with a larger context window.`);
+        return;
+      }
+      if (!r.fits) {
+        card(0, '1 · Memory', 'won’t fit', `weights ${fmt.num(r.weights / 1e9, 0)} GB`, `budget ${fmt.num(r.budget / 1e9, 0)} GB`, C.weight, true);
+        unavailable();
         say(`<b>The weights alone (${fmt.num(r.weights / 1e9, 0)} GB) don’t fit</b> in ${S.tp} × ${S.gpu.memGB} GB at 90% utilisation. Raise TP, pick a bigger GPU, or quantize the weights.`);
+        return;
+      }
+      if (!r.hasSequenceCapacity) {
+        card(0, '1 · Memory', '0 seqs', `${fmt.num(r.kvAvail / 1e9, 1)} GB KV room`, `need ${fmt.bytes(r.kvSeq)} / request`, C.weight, true);
+        unavailable();
+        say(`<b>One full-length request does not fit.</b> Weights and runtime leave ${fmt.bytes(Math.max(0, r.kvAvail))} for KV, but one request needs ${fmt.bytes(r.kvSeq)}. Reduce the context, use FP8 KV, raise TP, or pick a larger GPU.`);
         return;
       }
       card(0, '1 · Memory', `${fmt.num(r.kvAvail / 1e9, 1)} GB`, `KV room after weights`, `${fmt.bytes(r.kvSeq)} / request`, C.weight);

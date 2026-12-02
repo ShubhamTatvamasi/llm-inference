@@ -51,16 +51,24 @@
     function render() {
       clear(svg);
       const rows = CTX.map((c) => plan({ model: S.model, gpu: S.gpu, tp: S.tp, wBytes: 2, kvBytes: 2, prompt: c, output: 256, rps: 1, tpotSlo: 5000, ttftSlo: 100, util: 1 })); // no latency SLO: memory-bound picture
-      panel(0, 'Max concurrent requests (memory)', rows.map((r) => (r.fits ? r.maxSeqMem : null)), C.kv, (v) => fmt.int(v));
-      panel(1, 'TTFT floor: prefill time', rows.map((r) => (r.fits ? r.pT * 1000 : null)), C.prefill, (v) => fmt.ms(v));
-      const cpr = rows.map((r) => (r.fits && r.rpsRep > 0 ? (S.tp * S.gpu.pricePerHr) / (r.rpsRep * 3600) : null));
+      panel(0, 'Max concurrent requests (memory)', rows.map((r) => (r.hasSequenceCapacity ? r.maxSeqMem : null)), C.kv, (v) => fmt.int(v));
+      panel(1, 'TTFT floor: prefill time', rows.map((r) => (r.hasSequenceCapacity ? r.pT * 1000 : null)), C.prefill, (v) => fmt.ms(v));
+      const cpr = rows.map((r) => (r.hasSequenceCapacity && r.rpsRep > 0 ? (S.tp * S.gpu.pricePerHr) / (r.rpsRep * 3600) : null));
       panel(2, 'GPU cost per request (fully loaded)', cpr, C.weight, (v) => (v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(3)}`));
 
       const r = rows[S.i];
-      st.set('KV per request', fmt.bytes(r.kvSeq), `${LAB[S.i]} prompt + 256 out`);
-      st.set('Max concurrent (memory)', r.fits ? fmt.int(r.maxSeqMem) : '—', 'requests at this length', r.maxSeqMem < 8 ? C.waste : undefined);
-      st.set('TTFT floor', r.fits ? fmt.ms(r.pT * 1000) : '—', 'prefill only, no queue');
       const usd = (v: number | null) => (v ? (v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(3)}`) : '—');
+      if (r.contextError) {
+        st.set('KV per request', '—', r.contextError, C.waste);
+        st.set('Max concurrent (memory)', '—', 'invalid workload', C.waste);
+        st.set('TTFT floor', '—', 'invalid workload', C.waste);
+        st.set('Cost per request', '—', 'invalid workload', C.waste);
+        say(`<b>${r.contextError}</b> Choose a shorter context or a model with a larger context window.`);
+        return;
+      }
+      st.set('KV per request', fmt.bytes(r.kvSeq), `${LAB[S.i]} prompt + 256 out`);
+      st.set('Max concurrent (memory)', r.hasSequenceCapacity ? fmt.int(r.maxSeqMem) : '—', 'requests at this length', r.maxSeqMem < 8 ? C.waste : undefined);
+      st.set('TTFT floor', r.hasSequenceCapacity ? fmt.ms(r.pT * 1000) : '—', 'prefill only, no queue');
       st.set('Cost per request', usd(cpr[S.i]), `vs ${usd(cpr[0])} at 1k`);
       const ratio = rows[0].maxSeqMem && r.maxSeqMem ? rows[0].maxSeqMem / Math.max(1, r.maxSeqMem) : 0;
       say(`At <b>${LAB[S.i]}</b> tokens each request holds <b>${fmt.bytes(r.kvSeq)}</b> of KV, so ${ratio ? `<b>${Math.round(ratio)}× fewer</b> requests fit than at 1k` : 'the cache cannot hold even one'}. Prefill grows faster than linearly because attention is quadratic. Long contexts are expensive in three ways at once: fewer concurrent users, slower first tokens, and more GPU time per request.`);

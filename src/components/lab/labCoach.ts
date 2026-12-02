@@ -3,7 +3,7 @@
    - suggest():   try each single-knob change and rank the ones that help
    - EXERCISES:   goals a reader can reach by turning the knobs, checked automatically
    All of it runs the same first-order model as the panels (labModel.ts). */
-import { GPUS, getGPU, getModel } from '../../data/hardware';
+import { GPUS, contextError, getGPU, getModel } from '../../data/hardware';
 import { evaluate, type LabIn } from './labModel';
 
 export const B_STEPS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
@@ -28,13 +28,14 @@ export const toInput = (st: St): LabIn => ({
 export function summarize(st: St) {
   const inp = toInput(st);
   const asked = evaluate(inp);
-  const fits = asked.mem.fits && asked.mem.maxSeqs >= 1;
+  const context = contextError(inp.model, inp.prompt, inp.output);
+  const fits = !context && asked.mem.fits && asked.mem.maxSeqs >= 1;
   const over = fits && st.b > asked.mem.maxSeqs; // more requests than KV slots: the extra ones queue
   // only the requests that fit actually run, so speed and cost are those of the running batch
   const running = over ? asked.mem.maxSeqs : st.b;
   const r = over ? evaluate({ ...inp, batch: running }) : asked;
   const meetsSlo = st.s === 0 || r.perUser >= st.s;
-  return { inp, r, fits, over, running, total: r.total, cost: r.costPerM, perUser: r.perUser, ttft: r.ttft, tpot: r.tpot, reqPerS: r.reqPerS, maxSeqs: asked.mem.maxSeqs, meetsSlo, ok: fits && !over && meetsSlo };
+  return { inp, r, fits, context, over, running, total: r.total, cost: r.costPerM, perUser: r.perUser, ttft: r.ttft, tpot: r.tpot, reqPerS: r.reqPerS, maxSeqs: asked.mem.maxSeqs, meetsSlo, ok: fits && !over && meetsSlo };
 }
 export type Summary = ReturnType<typeof summarize>;
 

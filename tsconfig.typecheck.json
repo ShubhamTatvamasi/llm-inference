@@ -1,7 +1,7 @@
 {
-  /* Focused type-check for the pure-TypeScript core (data + lib + model logic), which the Astro
-     build does not type-check. Run with `npm run typecheck`; wired into CI. The .astro components
-     and the import.meta.glob data files are out of scope here (Astro build + check cover them). */
+  /* Type-check every pure-TypeScript module (data + lib + model logic), which the Astro build
+     does not type-check. Run with `npm run typecheck`; wired into CI. The .astro components are
+     validated by the Astro build and browser/site checks. */
   "compilerOptions": {
     "target": "esnext",
     "module": "esnext",
@@ -22,10 +22,5 @@
     "src/components/lab/*.ts",
     "src/components/hw/*.ts",
     "src/components/viz/*.ts"
-  ],
-  "exclude": [
-    "src/data/content.ts",
-    "src/data/graph.ts",
-    "src/data/search.ts"
   ]
 }

@@ -7,7 +7,7 @@
 <script>
   import { mountAll, h, select, slider, segmented, clear, checkbox } from '../../lib/viz';
   import { ACCELS } from '../../data/accelerators';
-  import { MODELS, getModel } from '../../data/hardware';
+  import { MODELS, contextError, getModel } from '../../data/hardware';
   import { evaluate, type LabIn } from '../lab/labModel';
   import { isSram, priceMid, placement, type Accel } from '../../data/accelType';
   import { toGPU, swatch, nf, priceStr } from './hwShared';
@@ -45,15 +45,19 @@
     checkbox(opts, 'Include previous generations and options that miss the SLO', st.all, (v) => { st.all = v; run(); });
     const summary = h('div', { class: 'narr hwf-sum', 'aria-live': 'polite' }, root);
     const wrap = h('div', { class: 'hwf-wrap' }, root);
-    h('p', { class: 'hwf-note', html: `Same first-order model as the <a href="${u('lab/')}">Inference Lab</a>: 75% of peak bandwidth, 50% of peak FLOPs, 2 ms per-step overhead, 90% memory utilisation, ring all-reduce over the scale-up fabric, list on-demand prices (midpoint). It finds the smallest tensor-parallel size that holds every concurrent request’s KV cache <i>and</i> meets the per-user speed. It ignores queueing, prefix-cache hits, speculative decoding and engine-specific kernels, so treat the ranking as a shortlist to <a href="${u('benchmarking/')}">benchmark</a>, not a verdict. SRAM-based chips (Groq, Cerebras) are left out: they shard a model over hundreds of chips and are sold per token. GeForce cards are priced at marketplace rates (RunPod, Vast.ai); NVIDIA’s driver licence restricts GeForce use in data centres, and marketplace capacity is not guaranteed.` }, root);
+    h('p', { class: 'hwf-note', html: `Same first-order model as the <a href="${u('lab/')}">Inference Lab</a>: 75% of peak bandwidth, 50% of peak FLOPs, 2 ms per-step overhead, 90% memory utilisation, ring all-reduce over the available scale-up or PCIe fabric, list on-demand prices (midpoint). Multi-node TP is excluded because the catalog has no scale-out network model. It finds the smallest tensor-parallel size that holds every concurrent request’s KV cache <i>and</i> meets the per-user speed. It ignores queueing, prefix-cache hits, speculative decoding and engine-specific kernels, so treat the ranking as a shortlist to <a href="${u('benchmarking/')}">benchmark</a>, not a verdict. SRAM-based chips (Groq, Cerebras) are left out: they shard a model over hundreds of chips and are sold per token. GeForce cards are priced at marketplace rates (RunPod, Vast.ai); NVIDIA’s driver licence restricts GeForce use in data centres, and marketplace capacity is not guaranteed.` }, root);
 
     function plan(a: Accel): Row {
-      const m = getModel(st.m); const gpu = toGPU(a);
+      const m = getModel(st.m);
       let last: Row | null = null;
       for (const tp of TPS) {
+        const place = placement(a, tp);
+        // There is no defensible scale-out fabric figure in the catalog. Do not let an
+        // NVLink-speed estimate across nodes win a price/performance ranking.
+        if (place === 'multi-node') return last ?? { a, tp, ok: false, place, cost: null, why: 'multi-node TP is not ranked' };
+        const gpu = toGPU(a, tp);
         const inp: LabIn = { model: m, gpu, tp, wBytes: st.w, kvBytes: st.kv, prompt: st.p, output: st.o, batch: st.c };
         const r = evaluate(inp);
-        const place = placement(a, tp);
         const cost = a.price ? r.costPerM : null;
         if (r.mem.maxSeqs < st.c) { last = { a, tp, r, ok: false, place, cost, why: r.mem.fits ? `KV for ${st.c} requests does not fit` : 'weights do not fit' }; continue; }
         if (r.perUser < st.slo) { last = { a, tp, r, ok: false, place, cost, why: `${nf(r.perUser)} tok/s per user, under the target` }; continue; }
@@ -63,18 +67,20 @@
     }
 
     function run() {
+      clear(wrap);
+      const m = getModel(st.m);
+      const context = contextError(m, st.p, st.o);
+      if (context) { summary.textContent = context; return; }
       const cand = ACCELS.filter((a) => !isSram(a) && priceMid(a) != null && (st.all || a.status !== 'legacy'));
       const rows = cand.map(plan).filter((r) => st.all || r.ok)
         .sort((x, y) => Number(y.ok) - Number(x.ok) || (x.cost ?? 1e9) - (y.cost ?? 1e9));
-      clear(wrap);
       const best = rows.find((r) => r.ok);
-      const m = getModel(st.m);
       summary.innerHTML = best
         ? `<b>Cheapest that meets the target:</b> ${best.tp}× ${best.a.name}, about <b>$${best.cost!.toFixed(2)}</b> per 1M output tokens at ${nf(best.r!.perUser)} tok/s per user. ${rows.filter((r) => r.ok).length} of ${cand.length} priced accelerators can serve ${st.c} concurrent ${k(st.p)}+${k(st.o)}-token requests of ${m.name}.`
         : `<b>Nothing meets this target</b> within 64 chips. Lower the per-user speed, the concurrency or the context, or quantize further.`;
       const t = h('table', { class: 'hwf-table' }, wrap);
       const hr = h('tr', {}, h('thead', {}, t));
-      ['Accelerator', 'Chips', 'TTFT', 'Per user', 'Replica total', '$/hr', '$ / 1M out'].forEach((x, i) => h('th', { class: i ? 'num' : '', text: x }, hr));
+      ['Accelerator', 'Chips', 'TTFT', 'Per user', 'Replica total', '$/hr', '$ / 1M out'].forEach((x, i) => h('th', { scope: 'col', class: i ? 'num' : '', text: x }, hr));
       const tb = h('tbody', {}, t);
       const maxCost = Math.max(...rows.filter((r) => r.ok && r.cost).map((r) => r.cost!), 0.01);
       rows.slice(0, st.all ? 60 : 25).forEach((row, i) => {

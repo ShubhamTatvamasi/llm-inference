@@ -95,7 +95,7 @@
 
     function renderTable() {
       const best = { mean: Math.min(...full.map((f) => f.mean)), hit: Math.max(...full.map((f) => f.hit)) };
-      tbl.innerHTML = `<table><thead><tr><th>Policy (full run, ${trace.length} requests)</th><th>Cache hit</th><th>Mean TTFT</th><th>p95 TTFT</th><th>Longest queue</th></tr></thead><tbody>${full
+      tbl.innerHTML = `<table><thead><tr><th scope="col">Policy (full run, ${trace.length} requests)</th><th scope="col">Cache hit</th><th scope="col">Mean TTFT</th><th scope="col">p95 TTFT</th><th scope="col">Longest queue</th></tr></thead><tbody>${full
         .map((f) => `<tr class="${f.p === policy ? 'on' : ''}"><td>${NAMES[f.p]}</td><td class="${f.hit === best.hit ? 'best' : ''}">${Math.round(f.hit * 100)}%</td><td class="${f.mean === best.mean ? 'best' : ''}">${f.mean.toFixed(1)} s</td><td>${f.p95.toFixed(1)} s</td><td>${f.maxQ}</td></tr>`)
         .join('')}</tbody></table>`;
     }

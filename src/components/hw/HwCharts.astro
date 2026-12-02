@@ -68,7 +68,7 @@ const { kind } = Astro.props;
       g.addEventListener('focus', () => { const r = g.getBoundingClientRect(); show({ clientX: r.right, clientY: r.top }); });
       g.addEventListener('blur', () => tip.hide());
       g.addEventListener('click', () => openSheet(p.a));
-      g.addEventListener('keydown', (e) => { if (e.key === 'Enter') openSheet(p.a); });
+      g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSheet(p.a); } });
     }
     // direct labels: try 8 positions around each point; skip if every spot collides with a label or another marker
     const marks: Box[] = list.map((p) => ({ x0: p.x - 6, y0: p.y - 6, x1: p.x + 6, y1: p.y + 6 }));

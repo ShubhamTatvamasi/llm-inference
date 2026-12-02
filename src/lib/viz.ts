@@ -149,15 +149,16 @@ export function slider(parent: Element, o: SliderOpts) {
   const wrap = h('label', { class: 'field' }, parent);
   h('span', { text: o.label }, wrap);
   const input = h('input', { type: 'range', min: o.min, max: o.max, step: o.step ?? 1, value: o.value }, wrap);
-  const val = h('span', { class: 'val' }, wrap);
+  const val = h('span', { class: 'val', 'aria-hidden': 'true' }, wrap);
   const f = o.format ?? ((v: number) => String(v));
-  const upd = () => { const v = Number(input.value); val.textContent = f(v); o.onInput(v); };
+  const paint = (v: number) => { val.textContent = f(v); input.setAttribute('aria-valuetext', f(v)); };
+  const upd = () => { const v = Number(input.value); paint(v); o.onInput(v); };
   input.addEventListener('input', upd);
-  val.textContent = f(o.value);
+  paint(o.value);
   return {
     input,
     get value() { return Number(input.value); },
-    set(v: number, fire = true) { input.value = String(v); val.textContent = f(v); if (fire) o.onInput(v); },
+    set(v: number, fire = true) { input.value = String(v); paint(v); if (fire) o.onInput(v); },
   };
 }
 
@@ -225,7 +226,9 @@ export function legend(parent: Element, items: [string, string][]) {
 
 export function narration(parent: Element) {
   const el = h('div', { class: 'narr', 'aria-live': 'polite' }, parent);
-  return (html: string) => { el.innerHTML = html; };
+  let current = '';
+  // Autoplaying diagrams render many times per second. Only announce an actual state change.
+  return (html: string) => { if (html === current) return; current = html; el.innerHTML = html; };
 }
 
 /* ---------------------------------------------------------------- player */
@@ -269,20 +272,25 @@ export function player(bar: Element, root: Element, o: PlayerOpts) {
     o.render();
     if (r === false) { done = true; if (!o.loop) pause(); }
   }
-  function startTimer() { timer = window.setInterval(() => { if (visible) tick(); }, interval / speed); }
+  function startTimer() {
+    stopTimer();
+    if (playing && visible && !document.hidden) timer = window.setInterval(tick, interval / speed);
+  }
   function stopTimer() { if (timer) window.clearInterval(timer); timer = undefined; }
-  function play() { if (done) { o.reset(); done = false; } playing = true; setBtn(); stopTimer(); startTimer(); }
+  function play() { if (done) { o.reset(); done = false; } playing = true; setBtn(); startTimer(); }
   function pause() { playing = false; setBtn(); stopTimer(); }
   function reset() { pause(); done = false; o.reset(); o.render(); }
 
   const io = new IntersectionObserver((es) => {
     for (const e of es) {
       visible = e.isIntersecting;
+      if (visible) startTimer(); else stopTimer();
       if (visible && o.autoplay && !playing && !done && !reducedMotion() && !started) { started = true; play(); }
     }
   }, { threshold: 0.25 });
   let started = false;
   io.observe(root);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTimer(); else startTimer(); });
 
   o.reset(); o.render();
   return { play, pause, reset, tick, get playing() { return playing; } };
@@ -293,20 +301,33 @@ export function player(bar: Element, root: Element, o: PlayerOpts) {
  * `frame(dt, t)` gets seconds since last frame and total seconds.
  */
 export function rafLoop(root: Element, frame: (dt: number, t: number) => void) {
-  let last = 0; let total = 0; let raf = 0; let visible = false; let running = true;
+  let last = 0; let total = 0; let raf = 0; let visible = false; let running = true; let stopped = false;
   const loop = (now: number) => {
+    raf = 0;
+    if (!visible || !running || stopped || document.hidden) { last = 0; return; }
     const dt = last ? Math.min(0.05, (now - last) / 1000) : 0;
     last = now; total += dt;
-    if (visible && running) frame(dt, total);
-    raf = requestAnimationFrame(loop);
+    frame(dt, total);
+    sync();
   };
-  const io = new IntersectionObserver((es) => { for (const e of es) { visible = e.isIntersecting; last = 0; } }, { threshold: 0.05 });
+  // Do not keep a 60 fps callback alive for off-screen diagrams or hidden tabs. Besides wasting
+  // battery, the old behaviour made every rafLoop on a long chapter run for the whole visit.
+  const sync = () => {
+    const active = visible && running && !stopped && !document.hidden;
+    if (active && !raf) raf = requestAnimationFrame(loop);
+    else if (!active && raf) { cancelAnimationFrame(raf); raf = 0; last = 0; }
+  };
+  const io = new IntersectionObserver((es) => {
+    for (const e of es) { visible = e.isIntersecting; last = 0; }
+    sync();
+  }, { threshold: 0.05 });
   io.observe(root);
-  raf = requestAnimationFrame(loop);
+  document.addEventListener('visibilitychange', sync);
+  sync();
   return {
-    pause() { running = false; }, resume() { running = true; last = 0; },
+    pause() { running = false; sync(); }, resume() { running = true; sync(); },
     get running() { return running; },
-    stop() { cancelAnimationFrame(raf); io.disconnect(); },
+    stop() { stopped = true; sync(); io.disconnect(); document.removeEventListener('visibilitychange', sync); },
   };
 }
 
