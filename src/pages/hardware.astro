@@ -145,7 +145,7 @@ const c = chapterUrl;
   <section id="method" class="hw-sec hw-prose">
     <h2>Method & sources</h2>
     <p>Specs come from vendor datasheets, product pages and architecture whitepapers, cross-checked against Hot Chips papers and independent analyses (Chips and Cheese, ServeTheHome, SemiAnalysis, TechPowerUp). Each spec sheet lists its own sources. Where a vendor publishes only sparse figures they are halved; where a value could not be verified it is left blank rather than guessed. Prices are typical on-demand ranges from public price lists and GPU price indexes, gathered in {VERIFIED}; treat them as indicative. Derived figures (ridge point, decode ceiling, fit) use the same first-order model as the <a href={c('gpu')}>GPU chapter</a> and the Lab: 75% of peak bandwidth and 90% of memory usable.</p>
-    <p>Found a wrong number? The data lives in one file, <code>src/data/accelerators.ts</code>, and every calculator on the site reads from it.</p>
+    <p>Found a wrong number? Catalog specs, prices and sources live in <code>src/data/accelerators.ts</code>. This page, Hardware Fit and the Inference Lab derive from it; the slim chapter-calculator list is checked against it at test time.</p>
   </section>
 
   <style>

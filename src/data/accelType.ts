@@ -44,7 +44,7 @@ export interface Accel {
   take: string;            // what it is good / bad at for LLM inference
   caveats?: string;        // spec-sheet traps, SKU variants, uncertainty
   sources: string[];
-  /** Id in the calculator GPU list (hardware.ts GPUS) when this chip is offered in the chapter calculators and the Lab. */
+  /** Stable legacy id in the slim calculator list (hardware.ts GPUS). The Lab preserves it as an alias. */
   calc?: string;
   smemKB?: number;         // shared memory per SM/CU, KB (only needed for calculator GPUs)
 }

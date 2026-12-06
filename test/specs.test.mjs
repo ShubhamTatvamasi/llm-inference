@@ -5,17 +5,20 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { GPUS, getGPU } from '../src/data/gpus.ts';
-import { MODELS, contextError, getModel, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
+import { MODELS, contextError, getModel, kvBytesForContext, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
 import { ACCELS } from '../src/data/accelerators.ts';
-import { decodeCeiling, priceMid } from '../src/data/accelType.ts';
-import { peakFlops, touchedWeightBytes, evaluate, memory, decodeStep, linkPerDir } from '../src/components/lab/labModel.ts';
-import { summarize } from '../src/components/lab/labCoach.ts';
+import { decodeCeiling, isSram, placement, priceMid } from '../src/data/accelType.ts';
+import { attnFlops, attnFlopsPerCtx, peakFlops, prefillAttnFlops, touchedWeightBytes, evaluate, memory, decodeStep, linkPerDir } from '../src/components/lab/labModel.ts';
+import { DEFAULT, EXERCISES, PRESETS, TPS, summarize, suggest, normalizeState } from '../src/components/lab/labCoach.ts';
+import { LAB_GPUS, getLabAccel, getLabGPU, labEligible, maxLabTP, resolveLabGPUId } from '../src/components/lab/labCatalog.ts';
 import { toGPU } from '../src/components/hw/hwShared.ts';
 import { plan, stepTime } from '../src/components/viz/capacityModel.ts';
 
 const llama8b = getModel('llama3-8b');
 const llama2 = getModel('llama2-7b');
 const deepseek = getModel('deepseek-v3');
+const kimi = getModel('kimi-k2');
+const gpt20 = getModel('gpt-oss-20b');
 const mixtral = getModel('mixtral-8x7b');
 const h100 = getGPU('h100');
 
@@ -184,8 +187,8 @@ describe('capacity planning', () => {
 describe('calculator GPU list ↔ full catalog (no silent drift)', () => {
   const byCalc = new Map(ACCELS.filter((a) => a.calc).map((a) => [a.calc, a]));
   test('every GPU in gpus.ts comes from a catalog entry with that calc id', () => {
-    assert.equal(GPUS.length, 11);
-    assert.equal(byCalc.size, 11);
+    assert.equal(GPUS.length, byCalc.size);
+    assert.deepEqual(new Set(GPUS.map((g) => g.id)), new Set(byCalc.keys()));
     for (const g of GPUS) assert.ok(byCalc.has(g.id), `no catalog entry with calc="${g.id}"`);
   });
   test('numeric specs match the catalog exactly', () => {
@@ -246,13 +249,175 @@ describe('Hardware Fit topology', () => {
   });
 });
 
+describe('Lab accelerator catalog', () => {
+  const expected = ACCELS.filter(labEligible);
+  test('is derived from the eligible ACCELS rather than copied into gpus.ts', () => {
+    assert.ok(expected.length >= 50, `only ${expected.length} eligible catalog entries`);
+    assert.equal(LAB_GPUS.length, expected.length);
+    assert.equal(LAB_GPUS.length, new Set(LAB_GPUS.map((g) => g.id)).size, 'canonical ids must be unique');
+    assert.equal(LAB_GPUS.length, new Set(LAB_GPUS.map((g) => g.accelId)).size, 'catalog ids must be unique');
+    for (const g of LAB_GPUS) {
+      const a = getLabAccel(g.accelId);
+      assert.ok(a, `${g.id} must resolve to a catalog entry`);
+      assert.equal(g.id, a.calc ?? a.id);
+      assert.equal(g.bf16TF, a.bf16);
+      assert.equal(g.memGB, a.memGB);
+      assert.equal(g.bwTBs, a.bwTBs);
+    }
+  });
+
+  test('legacy share ids are aliases of the same catalog entries', () => {
+    for (const g of GPUS) {
+      const a = ACCELS.find((x) => x.calc === g.id);
+      assert.ok(a, `${g.id} lost its calc mapping`);
+      assert.equal(resolveLabGPUId(g.id), g.id);
+      assert.equal(getLabGPU(g.id).accelId, a.id);
+      assert.equal(getLabGPU(a.id).id, g.id, `${a.id} should preserve the legacy canonical id`);
+      assert.equal(getLabGPU(g.id).pricePerHr, g.pricePerHr);
+    }
+  });
+
+  test('missing prices stay unavailable and are never zero', () => {
+    const unpriced = expected.filter((a) => a.price == null);
+    assert.ok(unpriced.length > 0);
+    assert.equal(LAB_GPUS.filter((g) => g.pricePerHr == null).length, unpriced.length);
+    for (const a of unpriced) {
+      const g = getLabGPU(a.calc ?? a.id);
+      assert.equal(g.pricePerHr, null, `${g.id} must not invent a price`);
+      assert.notEqual(g.pricePerHr, 0);
+    }
+  });
+
+  test('TP is capped at a documented non-multi-node scale-up domain', () => {
+    for (const g of LAB_GPUS) {
+      const a = getLabAccel(g.accelId);
+      const max = maxLabTP(g.id);
+      assert.ok(max >= 1 && TPS.includes(max), `${g.id} cap ${max} must be a Lab choice`);
+      for (const tp of TPS.filter((t) => t <= max)) {
+        const selected = getLabGPU(g.id, tp);
+        assert.notEqual(placement(a, tp), 'multi-node', `${g.id} at TP=${tp} crossed nodes`);
+        assert.ok(selected.bf16TF > 0 && selected.linkGBs > 0, `${g.id} at TP=${tp} has unusable topology`);
+      }
+    }
+    // Local unified-memory devices without a documented multi-device link do not pretend to be
+    // an eight-card PCIe server. A server card still gets its normal 8-GPU host.
+    assert.equal(maxLabTP('apple-m3-ultra'), 1);
+    assert.equal(maxLabTP('l40s'), 8);
+    assert.equal(maxLabTP('gb200'), 64);
+  });
+
+  test('A100 PCIe changes topology with the selected TP', () => {
+    assert.equal(linkPerDir(getLabGPU('a100-80gb-pcie', 1)), 300e9);
+    assert.equal(linkPerDir(getLabGPU('a100-80gb-pcie', 2)), 300e9);
+    assert.equal(linkPerDir(getLabGPU('a100-80gb-pcie', 4)), 32e9);
+  });
+
+  test('unpriced hardware is explorable but never cost-ranked', () => {
+    const st = { ...DEFAULT, g: 'gb200', tp: 1 };
+    const s = summarize(st);
+    assert.equal(s.fits, true);
+    assert.ok(Number.isFinite(s.total) && s.total > 0);
+    assert.ok(Number.isNaN(s.cost), 'unpriced hardware must not produce a numeric cost');
+
+    const choices = suggest(st);
+    assert.ok(choices.length > 0);
+    for (const choice of choices.filter((x) => x.ch === 'gpu')) {
+      assert.ok(Number.isFinite(choice.cost) && choice.cost > 0, 'hardware switches must be priced');
+      assert.ok(getLabAccel(choice.st.g).price, 'hardware switch must resolve to a catalog-priced id');
+    }
+    for (const choice of suggest({ ...DEFAULT })) assert.ok(Number.isFinite(choice.cost) && choice.cost > 0);
+  });
+});
+
 describe('MODELS catalog', () => {
-  test('models are internally consistent', () => {
+  test('models are internally consistent and large enough for the Lab', () => {
+    assert.ok(MODELS.length >= 18, `only ${MODELS.length} models`);
+    assert.equal(MODELS.length, new Set(MODELS.map((m) => m.id)).size, 'model ids must be unique');
     for (const m of MODELS) {
       assert.ok(m.params > 0 && m.layers > 0 && m.hidden > 0, `${m.id} positive dims`);
       assert.ok(m.activeParams > 0 && m.activeParams <= m.params, `${m.id} active <= total`);
+      assert.ok(Number.isInteger(m.layers) && Number.isInteger(m.heads) && Number.isInteger(m.kvHeads), `${m.id} integer shape`);
+      assert.ok(m.heads > 0 && m.kvHeads > 0 && m.heads % m.kvHeads === 0, `${m.id} query heads must shard evenly into KV heads`);
+      assert.ok(m.maxCtx >= 4096 && Number.isFinite(kvBytesPerToken(m, 2)), `${m.id} context and KV`);
+      assert.ok(m.source.startsWith('https://huggingface.co/'), `${m.id} needs an auditable model source`);
+      assert.equal(new URL(m.source).protocol, 'https:', `${m.id} source must be a URL`);
+      if (!m.experts) assert.equal(m.activeParams, m.params, `${m.id} dense active params must equal total`);
       if (m.experts) assert.ok(m.experts.active <= m.experts.total && m.experts.active >= 1, `${m.id} expert counts`);
-      assert.ok(Number.isFinite(kvBytesPerToken(m, 2)), `${m.id} kv bytes finite`);
+      if (m.attn === 'MLA') assert.ok(m.mlaDim > 0, `${m.id} MLA needs a latent dimension`);
+      if (m.attentionPattern) {
+        const p = m.attentionPattern;
+        assert.ok(p.slidingWindow > 0 && p.slidingLayers > 0 && p.slidingLayers < m.layers, `${m.id} sliding pattern`);
+        assert.notEqual(m.attn, 'MLA', `${m.id} MLA + sliding is not modelled`);
+      }
+    }
+  });
+
+  test('covers small dense, large dense, MoE and MLA entries', () => {
+    assert.ok(MODELS.some((m) => !m.experts && m.params < 10e9));
+    assert.ok(MODELS.some((m) => !m.experts && m.params > 100e9));
+    assert.ok(MODELS.some((m) => m.experts && m.experts.total > 100));
+    assert.ok(MODELS.some((m) => m.attn === 'MLA'));
+  });
+
+  test('sliding attention uses windowed KV and FLOPs after the window fills', () => {
+    const fullPerToken = kvBytesPerToken(gpt20, 2);
+    assert.equal(kvBytesForContext(gpt20, 128), fullPerToken * 128);
+    const perLayerToken = 2 * gpt20.kvHeads * gpt20.headDim * 2;
+    assert.equal(kvBytesForContext(gpt20, 256), perLayerToken * (12 * 256 + 12 * 128));
+    assert.ok(kvBytesForContext(gpt20, 256) < fullPerToken * 256);
+    assert.equal(attnFlops(gpt20, 128), attnFlopsPerCtx(gpt20) * 128);
+    assert.ok(attnFlops(gpt20, 256) < attnFlopsPerCtx(gpt20) * 256);
+    assert.ok(prefillAttnFlops(gpt20, 256) < 2 * gpt20.layers * 256 * 256 * gpt20.heads * gpt20.headDim);
+    assert.equal(kvBytesForContext(deepseek, 100), kvBytesPerToken(deepseek, 2) * 100);
+  });
+
+  test('new MoE and MLA architectures use the configured dimensions', () => {
+    assert.equal(kvBytesPerToken(kimi, 2), 61 * 576 * 2);
+    assert.equal(kvBytesForContext(kimi, 4096), 61 * 576 * 2 * 4096);
+    const gptRead = touchedWeightBytes(gpt20, 1, 1);
+    assert.ok(gptRead >= gpt20.activeParams && gptRead < gpt20.params);
+    assert.ok(touchedWeightBytes(gpt20, 1, 128) > gptRead);
+    const kimiRead = touchedWeightBytes(kimi, 1, 1);
+    assert.ok(kimiRead >= kimi.activeParams && kimiRead < kimi.params);
+    assert.equal(getModel('deepseek-r1').maxCtx, 163840);
+    assert.equal(gpt20.attentionPattern.slidingWindow, 128);
+    assert.equal(kimi.experts.total, 384);
+    assert.equal(kimi.experts.shared, 1);
+  });
+});
+
+describe('Lab presets, exercises and share state', () => {
+  const valid = (st) => {
+    assert.ok(MODELS.some((m) => m.id === st.m), `${st.m} is not a model`);
+    assert.ok(resolveLabGPUId(st.g), `${st.g} is not a Lab accelerator`);
+    assert.ok(TPS.includes(st.tp) && st.tp <= maxLabTP(st.g), `${st.g} cannot use TP=${st.tp}`);
+  };
+
+  test('default, every preset and every exercise start resolve', () => {
+    valid(DEFAULT);
+    for (const p of PRESETS) { valid(p.st); assert.ok(p.look.length > 20, `${p.name} needs an explanation`); }
+    for (const ex of EXERCISES) { valid(ex.start); assert.ok(ex.id && ex.check); }
+  });
+
+  test('old GPU aliases and oversized TP are normalized safely', () => {
+    const aliased = normalizeState({ ...DEFAULT, g: 'h100-sxm', tp: 64 });
+    assert.equal(aliased.g, 'h100');
+    assert.equal(aliased.tp, 8);
+    assert.equal(normalizeState({ ...DEFAULT, g: 'not-a-gpu', m: 'not-a-model' }).g, DEFAULT.g);
+  });
+
+  test('every exercise has a reachable solution at its fixed workload', () => {
+    const solutions = {
+      fit: { w: 'int4', tp: 2 },
+      batch: { b: 64 },
+      context: { kv: 'fp8' },
+      cost: { w: 'fp8', kv: 'fp8', b: 96 },
+      hardware: { g: 'b200', tp: 4, w: 'fp8', kv: 'fp8', b: 384 },
+    };
+    for (const ex of EXERCISES) {
+      const st = { ...ex.start, ...solutions[ex.id] };
+      const s = summarize(st);
+      assert.ok(ex.check(st, s), `${ex.id} has no reachable tested solution`);
     }
   });
 });

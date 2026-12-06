@@ -1,8 +1,8 @@
 /* First-order capacity model used by the capacity-planning chapter.
    Roofline-style estimates: decode reads weights + KV once per step; prefill is compute-bound.
    Efficiency factors are rough; real numbers come from load tests. */
-import { contextError, kvBytesPerToken, kvReplication, type GPU, type Model } from '../../data/hardware';
-import { peakFlops, touchedWeightBytes, attnFlopsPerCtx, linkPerDir, BW_EFF, FLOP_EFF, STEP_OVERHEAD, MEM_UTIL, runtimeOverhead } from '../lab/labModel';
+import { contextError, kvBytesForContext, kvReplication, type GPU, type Model } from '../../data/hardware';
+import { peakFlops, touchedWeightBytes, attnFlops, prefillAttnFlops, linkPerDir, BW_EFF, FLOP_EFF, STEP_OVERHEAD, MEM_UTIL, runtimeOverhead } from '../lab/labModel';
 
 export interface PlanIn {
   model: Model; gpu: GPU; tp: number;
@@ -26,8 +26,8 @@ export function flopsTotal(g: GPU, tp: number, wBytes: number) {
 export function stepTime(m: Model, g: GPU, tp: number, wBytes: number, kvBytes: number, B: number, ctx: number) {
   const bw = g.bwTBs * 1e12 * tp * BW_EFF;
   // MoE: the more tokens in the batch, the more distinct experts get touched (see labModel.touchedWeightBytes)
-  const mem = (touchedWeightBytes(m, wBytes, B) + B * ctx * kvBytesPerToken(m, kvBytes) * kvReplication(m, tp)) / bw;
-  const comp = (2 * m.activeParams * B + attnFlopsPerCtx(m) * ctx * B) / flopsTotal(g, tp, wBytes);
+  const mem = (touchedWeightBytes(m, wBytes, B) + B * kvBytesForContext(m, ctx, kvBytes) * kvReplication(m, tp)) / bw;
+  const comp = (2 * m.activeParams * B + attnFlops(m, ctx) * B) / flopsTotal(g, tp, wBytes);
   // Two all-reduces per layer: ring latency plus the activation bytes crossing the fabric.
   // Keep this identical to labModel.decodeStep(); omitting the bandwidth term understates TPOT at large batches.
   const comm = tp > 1
@@ -40,7 +40,7 @@ export function stepTime(m: Model, g: GPU, tp: number, wBytes: number, kvBytes: 
 export function prefillTime(m: Model, g: GPU, tp: number, wBytes: number, prompt: number) {
   const f = flopsTotal(g, tp, wBytes);
   const linear = 2 * m.activeParams * prompt;
-  const attn = 2 * m.layers * prompt * prompt * m.heads * m.headDim; // causal QKᵀ + AV
+  const attn = prefillAttnFlops(m, prompt); // causal QKᵀ + AV, sliding-window aware
   const wRead = touchedWeightBytes(m, wBytes, prompt) / (g.bwTBs * 1e12 * tp * BW_EFF);
   return Math.max((linear + attn) / f, wRead);
 }
@@ -55,9 +55,9 @@ export function plan(p: PlanIn) {
   const kvAvail = budget - weights - overhead;
   const weightsFit = kvAvail > 0;
   const fits = !contextIssue && weightsFit;
-  const kvTok = kvBytesPerToken(p.model, p.kvBytes) * kvReplication(p.model, p.tp); // across the TP group
   const seqTokens = p.prompt + p.output;
-  const kvSeq = kvTok * seqTokens;
+  const kvSeq = kvBytesForContext(p.model, seqTokens, p.kvBytes) * kvReplication(p.model, p.tp); // across the TP group
+  const kvTok = kvSeq / seqTokens;
   const maxSeqMem = fits ? Math.floor(kvAvail / kvSeq) : 0;
   const hasSequenceCapacity = fits && maxSeqMem >= 1;
   const avgCtx = p.prompt + p.output / 2;

@@ -47,19 +47,24 @@ export const host = (url: string) => { try { return new URL(url).hostname.replac
 /** Per-direction PCIe bandwidth for groups that outgrow the catalog entry's scale-up domain. */
 function pcieGBs(a: Accel) {
   if (/^PCIe/i.test(a.link?.name ?? '') && a.link?.GBs) return a.link.GBs;
-  const generation = /^Gen(\d)/i.exec(a.pcie ?? '')?.[1];
+  // Accept both catalogue spellings, "Gen5 x16" and "PCIe 5.0 x16".
+  const generation = /^(?:PCIe\s*)?(?:Gen\s*)?([3-6])(?:\.0)?/i.exec(a.pcie ?? '')?.[1];
   return ({ '3': 16, '4': 32, '5': 64, '6': 128 } as Record<string, number>)[generation ?? ''] ?? 32;
 }
 
+/** Catalog-backed GPUs can lack an hourly price. Null must stay null: treating it as zero
+    would make unexplorable hardware look artificially cheapest in cost rankings. */
+export type CatalogGPU = Omit<GPU, 'pricePerHr'> & { pricePerHr: number | null };
+
 /** Adapter: catalog entry + placement → the GPU shape used by the Lab's first-order model. */
-export function toGPU(a: Accel, tp = 1): GPU {
-  const mid = a.price ? (a.price[0] + a.price[1]) / 2 : 0;
+export function toGPU(a: Accel, tp = 1): CatalogGPU {
+  const mid = a.price ? Math.round(((a.price[0] + a.price[1]) / 2) * 100) / 100 : null;
   const place = placement(a, tp);
   const usePcie = place === 'pcie' || place === 'multi-node';
   return {
     id: a.id, name: a.name, memGB: a.memGB, bwTBs: a.bwTBs, bf16TF: a.bf16 ?? a.fp8 ?? 0,
     fp8TF: a.fp8 ?? null, fp4TF: a.fp4 ?? null, int8TOPS: a.int8 ?? null,
-    linkGBs: usePcie ? pcieGBs(a) : (a.link?.GBs ?? 32), linkBidirectional: place === 'fabric',
-    sms: a.cores ?? 0, l2MB: a.sramMB ?? 0, smemKB: 0, pricePerHr: mid,
+    linkGBs: usePcie ? pcieGBs(a) : (a.link?.GBs ?? 32), linkBidirectional: !usePcie && !!a.link,
+    sms: a.cores ?? 0, l2MB: a.sramMB ?? 0, smemKB: a.smemKB ?? 0, pricePerHr: mid,
   };
 }

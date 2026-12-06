@@ -13,6 +13,7 @@
     ridgeBF16, decodeCeiling, isSram, placement,
   } from '../../data/accelType';
   import { swatch, nf, memStr, priceStr, host, G_COLOR } from './hwShared';
+  import { labEligible } from '../lab/labCatalog';
   import { u } from '../../lib/url';
 
   const PREC = [{ value: 'bf16', label: 'BF16', b: 2 }, { value: 'fp8', label: 'FP8', b: 1 }, { value: 'fp4', label: 'FP4 / INT4', b: 0.5 }] as const;
@@ -171,7 +172,7 @@
       const inCmp = st.cmp.includes(a.id);
       const cb = h('button', { type: 'button', class: 'btn', text: inCmp ? 'Remove from compare' : 'Add to compare', disabled: !inCmp && st.cmp.length >= 4 }, acts);
       cb.addEventListener('click', () => { st.cmp = inCmp ? st.cmp.filter((x) => x !== a.id) : [...st.cmp, a.id]; persist(); render(); });
-      if (a.calc) h('a', { class: 'btn', href: `${u('lab/')}#g=${a.calc}`, text: 'Open in the Lab →' }, acts);
+      if (labEligible(a)) h('a', { class: 'btn', href: `${u('lab/')}#g=${a.calc ?? a.id}`, text: 'Open in the Lab →' }, acts);
       const x = h('button', { type: 'button', class: 'btn', 'aria-label': 'Close spec sheet', text: '✕' }, acts);
       x.addEventListener('click', () => { st.sel = null; persist(); render(); });
 

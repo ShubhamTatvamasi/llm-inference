@@ -8,21 +8,20 @@
   import { mountAll, svgRoot, s, rect, text, line, clear, h, select, slider, stats, C, fmt, hatchDefs, uniq } from '../../lib/viz';
   import { chapterUrl } from '../../lib/url';
   import { track } from '../../lib/analytics';
-  import { GPUS, MODELS, getGPU, getModel } from '../../data/hardware';
+  import { MODELS, getModel } from '../../data/hardware';
+  import { GROUP_LABEL } from '../../data/accelType';
   import { evaluate, sweep, decodeStep, peakFlops, type LabIn } from './labModel';
-  import { B_STEPS, P_STEPS, O_STEPS, W_DT, KV_DT, TPS, SLO_STEPS, DEFAULT, EXERCISES, summarize, suggest, bestBatch, toInput, type St } from './labCoach';
-
-
-  const PRESETS: { name: string; st: St; look: string }[] = [
-    { name: 'Chatbot · 8B on 1×H100', st: { ...DEFAULT }, look: 'Decode is memory-bound: each step re-reads all 16 GB of weights. Drag the batch up and watch total throughput climb much faster than per-user speed falls.' },
-    { name: '70B on 4×H100 · FP8', st: { m: 'llama3-70b', g: 'h100', tp: 4, w: 'fp8', kv: 'fp8', p: 2048, o: 512, b: 64, s: 0 }, look: 'Tensor parallelism splits the weights four ways, so each step reads ¼ of them per GPU, plus a little all-reduce time (teal).' },
-    { name: 'Long-context RAG · 32k prompts', st: { m: 'llama3-8b', g: 'h100', tp: 1, w: 'bf16', kv: 'bf16', p: 32768, o: 512, b: 8, s: 0 }, look: 'Now the KV cache dominates both memory and step time. Only a handful of requests fit, and TTFT is mostly attention FLOPs. Try KV = FP8.' },
-    { name: 'Will not fit · 70B on 1×4090', st: { m: 'llama3-70b', g: 'rtx4090', tp: 1, w: 'bf16', kv: 'bf16', p: 1024, o: 256, b: 1, s: 0 }, look: '141 GB of weights cannot fit in 24 GB. Try INT4 weights and more GPUs, and see how much is left for KV.' },
-    { name: 'MoE · DeepSeek-V3 on 8×H200', st: { m: 'deepseek-v3', g: 'h200', tp: 8, w: 'fp8', kv: 'bf16', p: 2048, o: 1024, b: 64, s: 0 }, look: '671B parameters, but only 37B are active per token. At batch 1 a step reads only the chosen experts. As the batch grows, more experts are touched, so weight reads grow too. MLA keeps each token’s KV tiny, but under tensor parallelism every GPU stores the full latent, so 8 GPUs give no more KV room per token than one.' },
-    { name: 'Compute-bound · huge batch', st: { m: 'llama3-8b', g: 'h100', tp: 1, w: 'fp8', kv: 'fp8', p: 128, o: 64, b: 512, s: 0 }, look: 'With 512 very short sequences the tensor cores finally become the bottleneck (the orange lane is longest). Now raise the prompt to 512 tokens: the KV reads take over again before compute does. Reaching compute-bound decode is harder than it looks.' },
-  ];
+  import { LAB_GPUS, getLabAccel, getLabGPU, maxLabTP, resolveLabGPUId } from './labCatalog';
+  import { B_STEPS, P_STEPS, O_STEPS, W_DT, KV_DT, TPS, SLO_STEPS, DEFAULT, PRESETS, EXERCISES, summarize, suggest, bestBatch, normalizeState, type St } from './labCoach';
 
   const nearest = (arr: number[], v: number) => arr.reduce((a, x) => (Math.abs(x - v) < Math.abs(a - v) ? x : a), arr[0]);
+  const modelGroup = (id: string) => {
+    const m = getModel(id);
+    if (m.experts) return 'Mixture of experts & MLA';
+    if (m.params < 20e9) return 'Small & local dense';
+    if (m.params < 100e9) return 'Mid-size dense';
+    return 'Large dense';
+  };
 
   const KEYS = ['m', 'g', 'tp', 'w', 'kv', 'p', 'o', 'b', 's'] as const;
   const pack = (st: St) => KEYS.map((k) => st[k]).join('.');
@@ -30,7 +29,7 @@
     const st = { ...DEFAULT };
     try {
       if (q.get('m') && MODELS.some((m) => m.id === q.get('m'))) st.m = q.get('m')!;
-      if (q.get('g') && GPUS.some((g) => g.id === q.get('g'))) st.g = q.get('g')!;
+      if (q.get('g') && resolveLabGPUId(q.get('g')!)) st.g = resolveLabGPUId(q.get('g')!)!;
       if (q.get('w') && W_DT.some((d) => d.value === q.get('w'))) st.w = q.get('w')!;
       if (q.get('kv') && KV_DT.some((d) => d.value === q.get('kv'))) st.kv = q.get('kv')!;
       if (q.get('tp')) st.tp = nearest(TPS, Number(q.get('tp')));
@@ -39,7 +38,7 @@
       if (q.get('b')) st.b = nearest(B_STEPS, Number(q.get('b')));
       if (q.get('s')) st.s = nearest(SLO_STEPS, Number(q.get('s')));
     } catch {}
-    return st;
+    return normalizeState(st);
   }
   const readHash = () => parse(new URLSearchParams(location.hash.slice(1)));
   /** A pinned baseline travels in the link as vs=<m.g.tp.w.kv.p.o.b.s> */
@@ -59,6 +58,7 @@
     let base: St | null = readBase();
     let solved = new Set<string>();
     try { solved = new Set(JSON.parse(localStorage.getItem('tbt-lab-done') || '[]')); } catch {}
+    solved = new Set([...solved].filter((id) => EXERCISES.some((ex) => ex.id === id)));
     const learn = (slug: string, label: string) => `<a class="lab-learn" href="${chapterUrl(slug)}">${label} →</a>`;
 
     /* ---------- presets ---------- */
@@ -72,14 +72,53 @@
     const lookEl = h('div', { class: 'lab-look', hidden: true }, root);
 
     /* ---------- controls ---------- */
+    interface Choice { value: string; label: string; group: string }
+    /** Native <select> + <optgroup> with an accessible filter that keeps the current value visible. */
+    function groupedPicker(parent: Element, label: string, choices: Choice[], value: string, onChange: (v: string) => void, placeholder: string) {
+      const wrap = h('div', { class: 'lab-picker' }, parent);
+      h('span', { class: 'lab-picker-label', text: label }, wrap);
+      const search = h('input', { type: 'search', class: 'lab-filter', placeholder, 'aria-label': placeholder }, wrap);
+      const sel = h('select', { 'aria-label': label }, wrap);
+      const id = uniq('lab-pick'); search.id = id + '-filter'; sel.id = id + '-select'; sel.setAttribute('aria-describedby', id + '-count');
+      const count = h('span', { class: 'lab-filter-note', id: id + '-count', 'aria-live': 'polite' }, wrap);
+      let current = value;
+      function fill() {
+        clear(sel);
+        const q = search.value.trim().toLowerCase();
+        let matches = q ? choices.filter((c) => `${c.label} ${c.group}`.toLowerCase().includes(q)) : choices.slice();
+        const selected = choices.find((c) => c.value === current);
+        if (selected && !matches.some((c) => c.value === current)) matches = [selected, ...matches];
+        const groups = new Map<string, Choice[]>();
+        for (const c of matches) groups.set(c.group, [...(groups.get(c.group) ?? []), c]);
+        for (const [group, items] of groups) {
+          const og = h('optgroup', { label: group }, sel);
+          for (const item of items) h('option', { value: item.value, text: item.label }, og);
+        }
+        sel.value = current;
+        count.textContent = q ? `${matches.length} of ${choices.length} shown` : `${choices.length} options`;
+      }
+      search.addEventListener('input', fill);
+      sel.addEventListener('change', () => { current = sel.value; onChange(current); });
+      fill();
+      return { sel, search, setValue(v: string) { current = v; fill(); } };
+    }
+
     const ctl = h('div', { class: 'lab-ctl' }, root);
     const g1 = h('div', { class: 'lab-cg' }, ctl);
     h('div', { class: 'lab-k', text: 'Hardware & model' }, g1);
-    const selM = select(g1, 'Model', MODELS.map((m) => ({ value: m.id, label: m.name })), st.m, (v) => { st.m = v; update(); });
-    const selG = select(g1, 'GPU', GPUS.map((g) => ({ value: g.id, label: g.name })), st.g, (v) => { st.g = v; update(); });
+    const modelChoices: Choice[] = MODELS.map((m) => ({ value: m.id, label: m.name, group: modelGroup(m.id) }));
+    const gpuChoices: Choice[] = LAB_GPUS.map((g) => {
+      const a = getLabAccel(g.accelId)!;
+      return { value: g.id, label: `${g.name} · ${g.memGB} GB${g.pricePerHr == null ? ' · price unavailable' : ''}`, group: GROUP_LABEL[a.group] };
+    });
+    const modelPick = groupedPicker(g1, 'Model', modelChoices, st.m, (v) => { st.m = v; update(); }, 'Filter models…');
+    const gpuPick = groupedPicker(g1, 'GPU', gpuChoices, st.g, (v) => { st.g = resolveLabGPUId(v)!; st.tp = normalizeState({ ...st, g: st.g }).tp; syncControls(); update(); }, 'Filter accelerators…');
     const selTP = select(g1, 'GPUs (TP)', TPS.map((t) => ({ value: String(t), label: `${t}×` })), String(st.tp), (v) => { st.tp = Number(v); update(); });
     const selW = select(g1, 'Weights', W_DT.map(({ value, label }) => ({ value, label })), st.w, (v) => { st.w = v; update(); });
     const selKV = select(g1, 'KV cache', KV_DT.map(({ value, label }) => ({ value, label })), st.kv, (v) => { st.kv = v; update(); });
+    const selection = h('div', { class: 'lab-selection' }, root);
+    const modelInfo = h('div', { class: 'lab-info' }, selection);
+    const gpuInfo = h('div', { class: 'lab-info' }, selection);
 
     const g2 = h('div', { class: 'lab-cg' }, ctl);
     h('div', { class: 'lab-k', text: 'Workload' }, g2);
@@ -90,8 +129,17 @@
     const slS = slider(g2, { label: 'Target per-user speed', min: 0, max: SLO_STEPS.length - 1, value: SLO_STEPS.indexOf(st.s), format: (i) => (SLO_STEPS[i] ? `≥ ${SLO_STEPS[i]} tok/s` : 'none'), onInput: (i) => { st.s = SLO_STEPS[i]; update(); } });
     slS.input.title = 'Your latency target. The trade-off curve marks it, and suggestions respect it.';
 
+    function syncTP() {
+      const max = maxLabTP(st.g);
+      for (const option of selTP.options) {
+        const value = Number(option.value);
+        option.disabled = value > max;
+        option.textContent = value > max ? `${value}× — exceeds catalogue scale-up domain` : `${value}×`;
+      }
+      selTP.title = `TP is capped at ${max}× by this accelerator’s documented scale-up domain; multi-node TP is not modelled.`;
+    }
     function syncControls() {
-      selM.value = st.m; selG.value = st.g; selTP.value = String(st.tp); selW.value = st.w; selKV.value = st.kv;
+      modelPick.setValue(st.m); gpuPick.setValue(st.g); syncTP(); selTP.value = String(st.tp); selW.value = st.w; selKV.value = st.kv;
       slP.set(P_STEPS.indexOf(st.p), false); slO.set(O_STEPS.indexOf(st.o), false); slB.set(B_STEPS.indexOf(st.b), false); slS.set(SLO_STEPS.indexOf(st.s), false);
     }
 
@@ -139,7 +187,7 @@
     const exHead = h('header', {}, exWrap);
     h('h2', { text: 'Exercises' }, exHead);
     const exCount = h('span', { class: 'lab-note' }, exHead);
-    h('p', { class: 'lab-sub', text: 'Five goals you can reach with the knobs above. Load a starting point, then change the setup until the goal is met; it is checked as you go.' }, exWrap);
+    h('p', { class: 'lab-sub', text: `${EXERCISES.length} goals you can reach with the knobs above. Load a starting point, then change the setup until the goal is met; it is checked as you go.` }, exWrap);
     const exItems = EXERCISES.map((ex) => {
       const li = h('div', { class: 'lab-exi' }, exWrap);
       const tick = h('span', { class: 'ex-tick', 'aria-hidden': 'true' }, li);
@@ -173,10 +221,32 @@
     });
 
     const hatchId = uniq('lh'); const hatch = hatchDefs(svgMem, hatchId, C.waste);
+    const baseUrl = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+
+    function paintSelection() {
+      clear(modelInfo); clear(gpuInfo);
+      const m = getModel(st.m);
+      const gpu = getLabGPU(st.g, st.tp);
+      const accel = getLabAccel(gpu.accelId)!;
+      const attn = `${m.attn}${m.attentionPattern ? ` · ${m.attentionPattern.slidingLayers}×${m.attentionPattern.slidingWindow}-token sliding + ${m.layers - m.attentionPattern.slidingLayers} full` : ''}`;
+      h('b', { text: m.name }, modelInfo);
+      h('span', { text: `${fmt.num(m.params)} total${m.experts ? ` / ${fmt.num(m.activeParams)} active` : ' dense'} · ${attn} · ${m.layers} layers · ${fmt.int(m.maxCtx)}-token context` }, modelInfo);
+      const source = h('a', { href: m.source, target: '_blank', rel: 'noopener noreferrer', text: 'source config ↗' }, modelInfo);
+      source.title = m.source;
+      if (m.notes) h('span', { class: 'lab-info-note', text: m.notes }, modelInfo);
+
+      h('b', { text: `${accel.vendor} ${accel.name}` }, gpuInfo);
+      h('span', { text: `${accel.family} · ${accel.segment.replace('-', ' ')} · ${fmt.num(gpu.memGB)} GB per GPU · ${gpu.bwTBs} TB/s` }, gpuInfo);
+      h('span', { text: gpu.pricePerHr == null ? 'Hourly price unavailable in the hardware catalog' : `≈ $${gpu.pricePerHr.toFixed(2)} per GPU-hour (catalog midpoint)` }, gpuInfo);
+      const link = h('a', { href: `${baseUrl}hardware/?gpu=${encodeURIComponent(accel.id)}`, text: 'hardware catalog entry →' }, gpuInfo);
+      link.title = `Open ${accel.name} in the hardware explorer`;
+    }
 
     function update(clearPreset = true) {
+      st = normalizeState(st);
       if (clearPreset) { presetBtns.forEach((x) => x.classList.remove('on')); lookEl.hidden = true; }
-      const model = getModel(st.m), gpu = getGPU(st.g);
+      const model = getModel(st.m), gpu = getLabGPU(st.g, st.tp);
+      paintSelection();
       // Clamp both sides of the workload: output alone can exceed a small context window.
       const output = [...O_STEPS].reverse().find((x) => x + P_STEPS[0] <= model.maxCtx && x <= st.o);
       if (output !== undefined && output !== st.o) { st.o = output; slO.set(O_STEPS.indexOf(st.o), false); }
@@ -195,7 +265,8 @@
       sts.set('Requests / s', fits ? (sum.reqPerS >= 10 ? sum.reqPerS.toFixed(0) : sum.reqPerS.toFixed(sum.reqPerS >= 1 ? 1 : 2)) : '—', fits ? `completing ${tok(st.o)}-token replies` : '');
       sts.set('Total throughput', fits ? `${fmt.int(sum.total)} tok/s` : '—', !fits ? '' : over ? `capped at ${sum.maxSeqs} running` : `${st.b} stream${st.b > 1 ? 's' : ''}, prefill included`);
       sts.set('Fits in KV', fits ? `${fmt.int(sum.maxSeqs)} req` : '0', `of ${tok(st.p + st.o)} tokens each`, over || !fits ? C.waste : C.kv);
-      sts.set('Cost / 1M output tok', fits ? `$${sum.cost.toFixed(sum.cost < 1 ? 3 : 2)}` : '—', `${st.tp} × $${gpu.pricePerHr}/h, prompts included`);
+      const priced = Number.isFinite(sum.cost);
+      sts.set('Cost / 1M output tok', fits && priced ? `$${sum.cost.toFixed(sum.cost < 1 ? 3 : 2)}` : 'Unavailable', !fits ? 'fit the workload to estimate throughput' : priced ? `${st.tp} × $${gpu.pricePerHr}/h, prompts included` : 'no hourly price in the hardware catalog');
 
       drawMem(inp, r, fits, over);
       drawStep(r, fits, sum.running);
@@ -238,7 +309,7 @@
       paintEx();
     }
 
-    const describe = (x: St) => `${getModel(x.m).name} on ${x.tp}× ${getGPU(x.g).name}, ${W_DT.find((d) => d.value === x.w)!.label} weights, ${KV_DT.find((d) => d.value === x.kv)!.label} KV, ${tok(x.p)} in / ${tok(x.o)} out, batch ${x.b}`;
+    const describe = (x: St) => `${getModel(x.m).name} on ${x.tp}× ${getLabGPU(x.g, x.tp).name}, ${W_DT.find((d) => d.value === x.w)!.label} weights, ${KV_DT.find((d) => d.value === x.kv)!.label} KV, ${tok(x.p)} in / ${tok(x.o)} out, batch ${x.b}`;
 
     /* ---- coach: what would help ---- */
     function drawCoach(sum: ReturnType<typeof summarize>) {
@@ -254,9 +325,11 @@
       for (const sg of list) {
         const b = h('button', { type: 'button', class: 'lab-sg', title: 'Apply this change' }, coach);
         h('b', { text: sg.label }, b);
-        const facts = Number.isFinite(sg.dCost) && sum.fits
-          ? `cost ${pct(sg.dCost)} · throughput ${pct(sg.dTotal)} · per user ${pct(sg.dUser)}`
-          : `$${sg.cost.toFixed(sg.cost < 1 ? 3 : 2)} per 1M tokens`;
+        const facts = Number.isFinite(sg.cost)
+          ? Number.isFinite(sg.dCost) && sum.fits
+            ? `cost ${pct(sg.dCost)} · throughput ${pct(sg.dTotal)} · per user ${pct(sg.dUser)}`
+            : `$${sg.cost.toFixed(sg.cost < 1 ? 3 : 2)} per 1M tokens`
+          : 'performance change only · hourly price unavailable';
         h('span', { text: facts }, b);
         b.addEventListener('click', () => { st = { ...sg.st }; syncControls(); update(); });
       }
@@ -295,8 +368,13 @@
       if (!fits) {
         const cx = X + px(m.total);
         line(svgMem, cx, Y - 8, cx, Y + Hh + 8, C.waste, { 'stroke-width': 2 });
-        text(svgMem, X, Y + Hh + 36, `Short by ${gb(m.weights + m.overhead - m.budget)}: the weights alone need ${gb(m.weights)}.`, { class: 't-small t-bold', style: `fill:${C.waste}` });
-        text(svgMem, X, Y + Hh + 54, 'Quantize the weights or add GPUs (TP).', { class: 't-small t-dim' });
+        if (m.kvAvail <= 0) {
+          text(svgMem, X, Y + Hh + 36, `Short by ${gb(m.weights + m.overhead - m.budget)}: the weights alone need ${gb(m.weights)}.`, { class: 't-small t-bold', style: `fill:${C.waste}` });
+          text(svgMem, X, Y + Hh + 54, 'Quantize the weights or add GPUs (TP).', { class: 't-small t-dim' });
+        } else {
+          text(svgMem, X, Y + Hh + 36, `Weights fit, but one full request needs ${gb(m.perSeq)} of KV and only ${gb(m.kvAvail)} is free.`, { class: 't-small t-bold', style: `fill:${C.waste}` });
+          text(svgMem, X, Y + Hh + 54, 'Shorten the context, use FP8 KV, or add GPUs (TP).', { class: 't-small t-dim' });
+        }
         return;
       }
       // per-request KV strip
@@ -478,6 +556,16 @@
   .lab :global(.lab-cg .field) { justify-content: space-between; }
   .lab :global(.lab-cg .field > span:first-child) { flex: 1; }
   .lab :global(.lab-cg select) { min-width: 0; max-width: 62%; }
+  .lab :global(.lab-picker) { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .lab :global(.lab-picker-label) { font-size: 0.8rem; color: var(--text-dim); }
+  .lab :global(.lab-cg .lab-picker select) { width: 100%; max-width: 100%; }
+  .lab :global(.lab-filter) { width: 100%; min-width: 0; font: inherit; font-size: 0.8rem; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+  .lab :global(.lab-filter-note) { font-size: 0.68rem; color: var(--text-faint); font-family: var(--font-mono); }
+  .lab :global(.lab-selection) { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .lab :global(.lab-info) { display: flex; flex-direction: column; gap: 2px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 0.78rem; color: var(--text-dim); line-height: 1.45; }
+  .lab :global(.lab-info b) { color: var(--text); font-size: 0.84rem; }
+  .lab :global(.lab-info a) { color: var(--accent); width: fit-content; }
+  .lab :global(.lab-info-note) { color: var(--text-faint); font-size: 0.72rem; }
   .lab :global(.lab-cg input[type='range']) { width: 150px; }
   .lab :global(.lab-batch) { accent-color: var(--c-decode) !important; }
   .lab :global(.stats) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -531,7 +619,7 @@
   .lab :global(.lab-note) { font-size: 0.78rem; color: var(--text-faint); flex: 1; min-width: 240px; }
   .lab:global(.lab-nofit) :global(.stat .v) { color: var(--text-faint); }
   @media (max-width: 900px) {
-    .lab :global(.lab-ctl), .lab :global(.lab-grid) { grid-template-columns: 1fr; }
+    .lab :global(.lab-ctl), .lab :global(.lab-grid), .lab :global(.lab-selection) { grid-template-columns: 1fr; }
   }
   /* phones: keep chart text legible and let the panel scroll sideways, as chapter diagrams do */
   @media (max-width: 640px) {

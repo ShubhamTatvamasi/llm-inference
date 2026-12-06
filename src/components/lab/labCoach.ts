@@ -3,15 +3,18 @@
    - suggest():   try each single-knob change and rank the ones that help
    - EXERCISES:   goals a reader can reach by turning the knobs, checked automatically
    All of it runs the same first-order model as the panels (labModel.ts). */
-import { GPUS, contextError, getGPU, getModel } from '../../data/hardware';
+import { MODELS, contextError, getModel } from '../../data/hardware';
 import { evaluate, type LabIn } from './labModel';
+import { LAB_GPUS, getLabGPU, maxLabTP, resolveLabGPUId } from './labCatalog';
 
 export const B_STEPS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
-export const P_STEPS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
+export const P_STEPS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 export const O_STEPS = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 export const W_DT = [{ value: 'bf16', label: 'BF16', b: 2 }, { value: 'fp8', label: 'FP8 / INT8', b: 1 }, { value: 'int4', label: 'INT4 / FP4', b: 0.5 }];
 export const KV_DT = [{ value: 'bf16', label: 'BF16', b: 2 }, { value: 'fp8', label: 'FP8', b: 1 }];
-export const TPS = [1, 2, 4, 8];
+/** Added 16/32/64 for documented large scale-up fabrics. The UI disables values above
+    the selected accelerator's catalogue domain; multi-node TP is never silently modelled. */
+export const TPS = [1, 2, 4, 8, 16, 32, 64];
 /** Per-user speed targets in tok/s; 0 means no target. */
 export const SLO_STEPS = [0, 10, 20, 30, 40, 50, 75, 100];
 
@@ -19,13 +22,38 @@ export const SLO_STEPS = [0, 10, 20, 30, 40, 50, 75, 100];
 export interface St { m: string; g: string; tp: number; w: string; kv: string; p: number; o: number; b: number; s: number }
 export const DEFAULT: St = { m: 'llama3-8b', g: 'h100', tp: 1, w: 'bf16', kv: 'bf16', p: 2048, o: 512, b: 32, s: 0 };
 
+/** A scenario is state plus the note shown with it. Kept pure so tests can resolve every id. */
+export interface Preset { name: string; st: St; look: string }
+export const PRESETS: Preset[] = [
+  { name: 'Chatbot · 8B on 1×H100', st: { ...DEFAULT }, look: 'Decode is memory-bound: each step re-reads all 16 GB of weights. Drag the batch up and watch total throughput climb much faster than per-user speed falls.' },
+  { name: '70B on 4×H100 · FP8', st: { m: 'llama3-70b', g: 'h100', tp: 4, w: 'fp8', kv: 'fp8', p: 2048, o: 512, b: 64, s: 0 }, look: 'Tensor parallelism splits the weights four ways, so each step reads ¼ of them per GPU, plus a little all-reduce time (teal).' },
+  { name: 'Long-context RAG · 32k prompts', st: { m: 'llama3-8b', g: 'h100', tp: 1, w: 'bf16', kv: 'bf16', p: 32768, o: 512, b: 8, s: 0 }, look: 'Now the KV cache dominates both memory and step time. Only a handful of requests fit, and TTFT is mostly attention FLOPs. Try KV = FP8.' },
+  { name: 'Will not fit · 70B on 1×4090', st: { m: 'llama3-70b', g: 'rtx4090', tp: 1, w: 'bf16', kv: 'bf16', p: 1024, o: 256, b: 1, s: 0 }, look: '141 GB of weights cannot fit in 24 GB. Try INT4 weights and more GPUs, and see how much is left for KV.' },
+  { name: 'MoE · DeepSeek-V3 on 8×H200', st: { m: 'deepseek-v3', g: 'h200', tp: 8, w: 'fp8', kv: 'bf16', p: 2048, o: 1024, b: 64, s: 0 }, look: '671B parameters, but only 37B are active per token. At batch 1 a step reads only the chosen experts. As the batch grows, more experts are touched, so weight reads grow too. MLA keeps each token’s KV tiny, but under tensor parallelism every GPU stores the full latent, so 8 GPUs give no more KV room per token than one.' },
+  { name: 'Compute-bound · huge batch', st: { m: 'llama3-8b', g: 'h100', tp: 1, w: 'fp8', kv: 'fp8', p: 128, o: 64, b: 512, s: 0 }, look: 'With 512 very short sequences the tensor cores finally become the bottleneck (the orange lane is longest). Now raise the prompt to 512 tokens: the KV reads take over again before compute does. Reaching compute-bound decode is harder than it looks.' },
+  { name: 'Local long context · Qwen3 4B', st: { m: 'qwen3-4b', g: 'rtx4090', tp: 1, w: 'bf16', kv: 'fp8', p: 32768, o: 512, b: 16, s: 0 }, look: 'A 4B model with a native 256K window fits its weights on one 4090. The 32K prompt’s KV cache, not the weights, now limits the batch. The prompt slider can go to 256K for this model.' },
+  { name: 'Local MoE · GPT-OSS 120B on one card', st: { m: 'gpt-oss-120b', g: 'rtxpro6000', tp: 1, w: 'int4', kv: 'bf16', p: 4096, o: 512, b: 32, s: 0 }, look: '117B total but 5.1B active. INT4 weights fit in 96 GB, and sliding attention on half the layers keeps long prompts’ KV cache much smaller than a full-attention model of the same size.' },
+  { name: 'Large MoE · Qwen3 235B on 8×MI300X', st: { m: 'qwen3-235b-a22b', g: 'mi300x', tp: 8, w: 'fp8', kv: 'fp8', p: 4096, o: 512, b: 64, s: 0 }, look: '235B total / 22B active at FP8. The wider expert set is touched as the batch grows; 192 GB per GPU leaves room for a useful KV pool.' },
+  { name: 'Rack-scale MLA · Kimi K2 on 16×GB200', st: { m: 'kimi-k2', g: 'gb200', tp: 16, w: 'fp8', kv: 'fp8', p: 4096, o: 1024, b: 16, s: 0 }, look: '1T total / 32B active with MLA. Sixteen GPUs sit inside GB200’s documented NVLink domain, so TP=16 is modelled as fast fabric rather than multi-node Ethernet. This hardware catalogue has no hourly price, so performance is available while cost is not.' },
+];
+
+/** Resolve aliases and clamp TP to the selected hardware's documented scale-up domain. */
+export function normalizeState(st: St): St {
+  const m = MODELS.some((x) => x.id === st.m) ? st.m : DEFAULT.m;
+  const g = resolveLabGPUId(st.g) ?? DEFAULT.g;
+  const supported = TPS.filter((t) => t <= maxLabTP(g));
+  const wanted = Number.isFinite(st.tp) ? st.tp : 1;
+  const tp = supported.reduce((a, b) => (Math.abs(b - wanted) < Math.abs(a - wanted) ? b : a), supported[0]);
+  return { ...st, m, g, tp };
+}
+
 export const toInput = (st: St): LabIn => ({
-  model: getModel(st.m), gpu: getGPU(st.g), tp: st.tp,
+  model: getModel(st.m), gpu: getLabGPU(st.g, st.tp), tp: st.tp,
   wBytes: W_DT.find((d) => d.value === st.w)!.b, kvBytes: KV_DT.find((d) => d.value === st.kv)!.b,
   prompt: st.p, output: st.o, batch: st.b,
 });
 
-export function summarize(st: St) {
+function computeSummary(st: St) {
   const inp = toInput(st);
   const asked = evaluate(inp);
   const context = contextError(inp.model, inp.prompt, inp.output);
@@ -37,7 +65,21 @@ export function summarize(st: St) {
   const meetsSlo = st.s === 0 || r.perUser >= st.s;
   return { inp, r, fits, context, over, running, total: r.total, cost: r.costPerM, perUser: r.perUser, ttft: r.ttft, tpot: r.tpot, reqPerS: r.reqPerS, maxSeqs: asked.mem.maxSeqs, meetsSlo, ok: fits && !over && meetsSlo };
 }
-export type Summary = ReturnType<typeof summarize>;
+export type Summary = ReturnType<typeof computeSummary>;
+
+/** bestBatch() and the hardware scan revisit the same states many times. State is immutable
+    and numeric data is static, so a bounded cache keeps ~58-GPU suggestions responsive. */
+const summaryCache = new Map<string, Summary>();
+const cacheKey = (st: St) => JSON.stringify(st);
+export function summarize(st: St): Summary {
+  const key = cacheKey(st);
+  const hit = summaryCache.get(key);
+  if (hit) return hit;
+  const value = computeSummary(st);
+  if (summaryCache.size >= 4096) summaryCache.clear();
+  summaryCache.set(key, value);
+  return value;
+}
 
 /** Largest batch that fits in the KV cache and keeps the per-user target, or null if none does. */
 export function bestBatch(st: St): number | null {
@@ -51,8 +93,9 @@ export interface Suggestion {
   /** chapter that explains why this helps */
   ch: string;
   st: St;
+  /** NaN when the selected hardware has no catalogue hourly price */
   cost: number;
-  /** relative change vs the current setup (0.25 = +25%); NaN when the current setup does not run */
+  /** relative change vs the current setup (0.25 = +25%); NaN when either price is unavailable */
   dCost: number; dTotal: number; dUser: number;
 }
 
@@ -63,20 +106,30 @@ function moves(st: St): Move[] {
   if (wi < W_DT.length - 1) out.push({ label: `Weights → ${W_DT[wi + 1].label}`, ch: 'quantization', apply: (x) => ({ ...x, w: W_DT[wi + 1].value }) });
   if (wi === 0) out.push({ label: `Weights → ${W_DT[2].label}`, ch: 'quantization', apply: (x) => ({ ...x, w: W_DT[2].value }) });
   if (st.kv !== 'fp8') out.push({ label: 'KV cache → FP8', ch: 'kv-cache', apply: (x) => ({ ...x, kv: 'fp8' }) });
-  if (st.tp < 8) out.push({ label: `${st.tp * 2}× GPUs`, ch: 'parallelism', apply: (x) => ({ ...x, tp: st.tp * 2 }) });
-  if (st.tp > 1) out.push({ label: `${st.tp / 2}× GPU${st.tp / 2 > 1 ? 's' : ''}`, ch: 'parallelism', apply: (x) => ({ ...x, tp: st.tp / 2 }) });
+  const ti = TPS.indexOf(st.tp);
+  const max = maxLabTP(st.g);
+  if (ti >= 0 && ti < TPS.length - 1 && TPS[ti + 1] <= max) {
+    const next = TPS[ti + 1];
+    out.push({ label: `${next}× GPUs`, ch: 'parallelism', apply: (x) => ({ ...x, tp: next }) });
+  }
+  if (ti > 0) {
+    const next = TPS[ti - 1];
+    out.push({ label: `${next}× GPU${next > 1 ? 's' : ''}`, ch: 'parallelism', apply: (x) => ({ ...x, tp: next }) });
+  }
   out.push({ label: 'Best batch', ch: 'batching', apply: (x) => { const b = bestBatch(x); return b && b !== x.b ? { ...x, b } : null; } });
   return out;
 }
 
 /** The single-knob changes worth making, cheapest first. If the setup does not run and no single
-    change fixes it, pairs of changes are tried. A different GPU is offered separately (cheapest one). */
+    change fixes it, pairs of changes are tried. A different GPU is offered separately (cheapest
+    genuinely priced one); unpriced hardware is never entered into a cost ranking. */
 export function suggest(st: St, max = 4): Suggestion[] {
   const cur = summarize(st);
+  const priced = Number.isFinite(cur.cost);
+  const rel = (a: number, b: number) => (cur.fits && Number.isFinite(a) && Number.isFinite(b) ? a / b - 1 : NaN);
   const mk = (label: string, ch: string, next: St): Suggestion | null => {
     const s = summarize(next);
-    if (!s.ok || !Number.isFinite(s.cost)) return null;
-    const rel = (a: number, b: number) => (cur.fits ? a / b - 1 : NaN);
+    if (!s.ok) return null;
     return { label, ch, st: next, cost: s.cost, dCost: rel(s.cost, cur.cost), dTotal: rel(s.total, cur.total), dUser: rel(s.perUser, cur.perUser) };
   };
   const named = (m: Move, next: St) => (m.label === 'Best batch' ? `Batch → ${next.b}` : m.label);
@@ -95,23 +148,24 @@ export function suggest(st: St, max = 4): Suggestion[] {
       const s = mk(`${named(ms[i], a)} + ${named(ms[j], b)}`, ms[i].ch, b); if (s) found.push(s);
     }
   }
-  // the cheapest other GPU for this model and precision, at its own best batch
+  // the cheapest other *priced* GPU, at a TP supported by that hardware and its own best batch
   let alt: Suggestion | null = null;
-  for (const g of GPUS) {
-    if (g.id === st.g) continue;
-    const base = { ...st, g: g.id };
+  for (const option of LAB_GPUS) {
+    if (option.id === st.g || option.pricePerHr == null) continue;
+    const tp = Math.min(st.tp, maxLabTP(option.id));
+    const base = { ...st, g: option.id, tp };
     const b = summarize(base).ok ? st.b : bestBatch(base);
     if (!b) continue;
-    const s = mk(`Switch to ${st.tp}× ${g.name}${b !== st.b ? ` at batch ${b}` : ''}`, 'gpu', { ...base, b });
-    if (s && (!alt || s.cost < alt.cost)) alt = s;
+    const s = mk(`Switch to ${tp}× ${option.name}${b !== st.b ? ` at batch ${b}` : ''}`, 'gpu', { ...base, b });
+    if (s && Number.isFinite(s.cost) && (!alt || s.cost < alt.cost)) alt = s;
   }
-  // knob changes first (cheapest first); the hardware switch is a bigger decision, so it comes last
+  // knob changes first (cheapest first when cost exists); the hardware switch is a bigger decision
   const seen = new Set<string>();
   const knobs = found
-    .filter((s) => !cur.ok || s.cost < cur.cost * 0.97)
-    .sort((a, b) => a.cost - b.cost)
+    .filter((s) => !cur.ok || !priced || (Number.isFinite(s.cost) && s.cost < cur.cost * 0.97))
+    .sort((a, b) => (Number.isFinite(a.cost) && Number.isFinite(b.cost) ? a.cost - b.cost : summarize(b.st).total - summarize(a.st).total))
     .filter((s) => { const k = JSON.stringify(s.st); if (seen.has(k)) return false; seen.add(k); return true; });
-  const hw = alt && (!cur.ok || alt.cost < cur.cost * 0.97) ? [alt] : [];
+  const hw = alt && (!cur.ok || !priced || alt.cost < cur.cost * 0.97) ? [alt] : [];
   return [...knobs.slice(0, max - hw.length), ...hw];
 }
 

@@ -4,7 +4,8 @@
    compute-bound, and achieved efficiency is a fixed fraction of the spec sheet.
    Throughput and cost include the GPU time spent prefilling newly arriving requests.
    Every term is returned separately so the Lab can draw *why* a step takes as long as it does. */
-import { kvBytesPerToken, kvReplication, type GPU, type Model } from '../../data/hardware';
+import { fullAttentionLayers, kvBytesForContext, kvReplication, type Model } from '../../data/hardware';
+import type { CatalogGPU } from '../hw/hwShared';
 
 export const BW_EFF = 0.75;    // achieved / peak HBM bandwidth
 export const FLOP_EFF = 0.5;   // achieved / peak tensor FLOPs (MFU)
@@ -15,13 +16,13 @@ export const MEM_UTIL = 0.9;   // gpu_memory_utilization
 export const runtimeOverhead = (totalMemBytes: number, tp: number) => Math.max(1.5e9 * tp, 0.04 * totalMemBytes);
 
 export interface LabIn {
-  model: Model; gpu: GPU; tp: number;
+  model: Model; gpu: CatalogGPU; tp: number;
   wBytes: number;   // bytes per weight
   kvBytes: number;  // bytes per KV element
   prompt: number; output: number; batch: number;
 }
 
-export function peakFlops(g: GPU, wBytes: number) {
+export function peakFlops(g: CatalogGPU, wBytes: number) {
   // 4-bit weights on a chip with FP4 tensor cores are served as W4A4 (NVFP4 / MXFP4) and get FP4 FLOPs;
   // elsewhere 4-bit is weight-only and dequantised on the fly, so the math runs at FP8 (if present) or BF16.
   // 8-bit weights use FP8 tensor cores, or INT8 (W8A8, e.g. SmoothQuant) on chips without FP8.
@@ -30,10 +31,29 @@ export function peakFlops(g: GPU, wBytes: number) {
   return g.bf16TF * 1e12;
 }
 
-/** Attention FLOPs per token per unit of context. MLA (absorbed) attends in the 512-dim latent with a
-    64-dim RoPE part, so each head does 2·(576 + 512) FLOPs per cached token instead of 4·headDim. */
+/** Full-attention FLOPs per token per unit of context. MLA (absorbed) attends in the 512-dim
+    latent with a 64-dim RoPE part, so each head does 2·(576 + 512) FLOPs per cached token
+    instead of 4·headDim. Kept as the conservative upper bound for mixed-attention models. */
 export const attnFlopsPerCtx = (m: Model) =>
   m.attn === 'MLA' && m.mlaDim ? 2 * m.layers * m.heads * (m.mlaDim + (m.mlaDim - 64)) : 4 * m.layers * m.heads * m.headDim;
+
+/** Decode attention FLOPs for one token at the current context. Sliding layers stop growing
+    once their window is full; full layers continue over the whole context. */
+export function attnFlops(m: Model, context: number) {
+  if (m.attn === 'MLA' || !m.attentionPattern) return attnFlopsPerCtx(m) * context;
+  const perLayer = 4 * m.heads * m.headDim;
+  return perLayer * (fullAttentionLayers(m) * context + m.attentionPattern.slidingLayers * Math.min(context, m.attentionPattern.slidingWindow));
+}
+
+/** Causal prefill attention FLOPs. For a full layer this is the existing 2·L·n²·H·d
+    approximation; a sliding layer attends to at most `window` prior positions. */
+export function prefillAttnFlops(m: Model, tokens: number) {
+  if (m.attn === 'MLA' || !m.attentionPattern) return 2 * m.layers * tokens * tokens * m.heads * m.headDim;
+  const perLayer = 2 * m.heads * m.headDim;
+  const w = m.attentionPattern.slidingWindow;
+  const slidingPairs = tokens <= w ? tokens * tokens : tokens * w - (w * (w - 1)) / 2;
+  return perLayer * (fullAttentionLayers(m) * tokens * tokens + m.attentionPattern.slidingLayers * slidingPairs);
+}
 
 /** Bytes of weights a decode step must read: MoE batches touch more experts as B grows. */
 export function touchedWeightBytes(m: Model, wBytes: number, B: number) {
@@ -47,21 +67,21 @@ export function touchedWeightBytes(m: Model, wBytes: number, B: number) {
 
 /** Per-direction GPU↔GPU bandwidth. hardware.ts quotes NVLink / Infinity Fabric as both
     directions summed (H100: 900 = 450 each way) but PCIe cards per direction. */
-export const linkPerDir = (g: GPU) => ((g.linkBidirectional ?? (g.linkGBs > 100)) ? g.linkGBs / 2 : g.linkGBs) * 1e9;
+export const linkPerDir = (g: CatalogGPU) => ((g.linkBidirectional ?? (g.linkGBs > 100)) ? g.linkGBs / 2 : g.linkGBs) * 1e9;
 
 export function decodeStep(p: LabIn, B = p.batch) {
   const { model: m, gpu: g, tp } = p;
   const bw = g.bwTBs * 1e12 * tp * BW_EFF;
   const flops = peakFlops(g, p.wBytes) * tp * FLOP_EFF;
   const ctx = p.prompt + p.output / 2; // average context over a request's life
-  const kvTok = kvBytesPerToken(m, p.kvBytes) * kvReplication(m, tp); // bytes across the TP group
+  const kvTok = kvBytesForContext(m, ctx, p.kvBytes) * kvReplication(m, tp); // bytes across the TP group
   const wB = touchedWeightBytes(m, p.wBytes, B);
-  const kvB = B * ctx * kvTok;
+  const kvB = B * kvTok;
   const tWeights = wB / bw;
   const tKV = kvB / bw;
   const linFlops = 2 * m.activeParams * B;
-  const attnFlops = attnFlopsPerCtx(m) * ctx * B; // q·K and p·V over the context
-  const tCompute = (linFlops + attnFlops) / flops;
+  const attn = attnFlops(m, ctx) * B; // q·K and p·V over the context
+  const tCompute = (linFlops + attn) / flops;
   // two all-reduces of B×hidden activations per layer (ring: 2(n-1)/n of the data, plus latency)
   const tComm = tp > 1
     ? 2 * m.layers * (12e-6 * Math.log2(tp) + (2 * (tp - 1) / tp) * (B * m.hidden * 2) / linkPerDir(g))
@@ -69,7 +89,7 @@ export function decodeStep(p: LabIn, B = p.batch) {
   const tMem = tWeights + tKV;
   const step = Math.max(tMem, tCompute) + tComm + STEP_OVERHEAD;
   const bytes = wB + kvB;
-  const ai = (linFlops + attnFlops) / bytes; // arithmetic intensity, FLOPs per byte
+  const ai = (linFlops + attn) / bytes; // arithmetic intensity, FLOPs per byte
   const bound: 'weights' | 'kv' | 'compute' = tCompute > tMem ? 'compute' : tKV > tWeights ? 'kv' : 'weights';
   return { step, tWeights, tKV, tCompute, tComm, tOverhead: STEP_OVERHEAD, tMem, ai, bound, wB, kvB, ctx };
 }
@@ -78,11 +98,11 @@ export function prefill(p: LabIn) {
   const { model: m, gpu: g, tp, prompt: n } = p;
   const flops = peakFlops(g, p.wBytes) * tp * FLOP_EFF;
   const lin = 2 * m.activeParams * n;
-  const attn = 2 * m.layers * n * n * m.heads * m.headDim; // causal: half of 4·L·n²·H·d (prefill runs MLA un-absorbed)
+  const attn = prefillAttnFlops(m, n);
   const tCompute = (lin + attn) / flops;
   // a long prompt routes enough tokens to touch nearly every MoE expert, so read the touched set, not just active params
   const tWeights = touchedWeightBytes(m, p.wBytes, n) / (g.bwTBs * 1e12 * tp * BW_EFF);
-  const ai = (lin + attn) / (m.params * p.wBytes + n * kvBytesPerToken(m, p.kvBytes));
+  const ai = (lin + attn) / (m.params * p.wBytes + kvBytesForContext(m, n, p.kvBytes));
   return { t: Math.max(tCompute, tWeights), tCompute, tWeights, attnShare: attn / (lin + attn), ai };
 }
 
@@ -92,8 +112,9 @@ export function memory(p: LabIn) {
   const weights = p.model.params * p.wBytes;
   const overhead = runtimeOverhead(total, p.tp); // activations, CUDA graphs, workspace
   const kvAvail = budget - weights - overhead;
-  const kvTok = kvBytesPerToken(p.model, p.kvBytes) * kvReplication(p.model, p.tp); // across the TP group
-  const perSeq = kvTok * (p.prompt + p.output); // a full-length request's KV
+  const context = p.prompt + p.output;
+  const perSeq = kvBytesForContext(p.model, context, p.kvBytes) * kvReplication(p.model, p.tp); // a full-length request's KV
+  const kvTok = perSeq / context; // occupied bytes per token across the TP group
   const maxSeqs = kvAvail > 0 ? Math.floor(kvAvail / perSeq) : 0;
   const kvUsed = Math.min(Math.max(0, kvAvail), p.batch * perSeq);
   return { total, budget, weights, overhead, kvAvail, kvTok, perSeq, maxSeqs, kvUsed, fits: kvAvail > 0 };
@@ -120,7 +141,7 @@ export function evaluate(p: LabIn) {
   const total = p.output / cycle; // output tokens/s, prefill time included
   const reqPerS = 1 / cycle;
   const gpus = p.tp;
-  const costPerM = (gpus * p.gpu.pricePerHr) / (total * 3600) * 1e6;
+  const costPerM = p.gpu.pricePerHr == null ? NaN : (gpus * p.gpu.pricePerHr) / (total * 3600) * 1e6;
   return { mem, d, pf, ttft, tpot, step: d.step, pfShare, e2e, perUser, total, reqPerS, costPerM };
 }
 

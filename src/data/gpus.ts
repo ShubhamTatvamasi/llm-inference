@@ -1,7 +1,8 @@
-/* The GPU list offered by the chapter calculators and the Inference Lab (data/hardware.ts re-exports
-   these, so page code is unchanged). Kept separate from the full accelerator catalog
-   (accelerators.ts, ~76 chips with marketing prose and source URLs) so a chapter page with a
-   calculator does not download the entire catalog just to power a dropdown.
+/* The slim GPU list offered by the chapter calculators (data/hardware.ts re-exports these, so
+   page code is unchanged). The Inference Lab does not use this list: it derives its broader
+   options from the full accelerator catalog in accelerators.ts. Keeping this list separate means
+   a chapter page with a calculator does not download the catalog's marketing prose and sources
+   just to power a dropdown.
 
    The numbers are the same spec-sheet peaks the catalog uses (dense FLOPs, decimal GB/TB/s,
    bidirectional scale-up — see accelType.ts), and are kept in sync with the catalog entry whose
