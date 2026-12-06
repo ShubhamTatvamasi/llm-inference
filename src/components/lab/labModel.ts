@@ -33,27 +33,66 @@ export function peakFlops(g: CatalogGPU, wBytes: number) {
 
 /** Full-attention FLOPs per token per unit of context. MLA (absorbed) attends in the 512-dim
     latent with a 64-dim RoPE part, so each head does 2·(576 + 512) FLOPs per cached token
-    instead of 4·headDim. Kept as the conservative upper bound for mixed-attention models. */
+    instead of 4·headDim. Kept as the conservative context-growing upper bound; the fixed
+    recurrent update work of hybrid models is added by attnFlops instead. */
 export const attnFlopsPerCtx = (m: Model) =>
   m.attn === 'MLA' && m.mlaDim ? 2 * m.layers * m.heads * (m.mlaDim + (m.mlaDim - 64)) : 4 * m.layers * m.heads * m.headDim;
 
-/** Decode attention FLOPs for one token at the current context. Sliding layers stop growing
-    once their window is full; full layers continue over the whole context. */
+/** Decode attention FLOPs for one token at the current context.
+    - Sliding layers stop growing once their window is full.
+    - Chunked layers (Llama 4) cost only the current chunk position, not a sliding window.
+    - Hybrid models add full-attention layers over the context plus a fixed recurrent update.
+    - DSA selects top-k cached tokens for the main MLA attention while the indexer scores the
+      full context. */
 export function attnFlops(m: Model, context: number) {
+  if (m.sparseAttention) {
+    const s = m.sparseAttention;
+    const main = attnFlopsPerCtx(m) * Math.min(context, s.topK);
+    const indexer = 2 * m.layers * s.indexerHeads * s.indexerHeadDim * context;
+    return main + indexer;
+  }
+  if (m.recurrentAttention) {
+    const r = m.recurrentAttention;
+    return 4 * m.heads * m.headDim * r.fullLayers * context + r.layers * r.updateFlopsPerTokenPerLayer;
+  }
   if (m.attn === 'MLA' || !m.attentionPattern) return attnFlopsPerCtx(m) * context;
   const perLayer = 4 * m.heads * m.headDim;
-  return perLayer * (fullAttentionLayers(m) * context + m.attentionPattern.slidingLayers * Math.min(context, m.attentionPattern.slidingWindow));
+  const local = m.attentionPattern;
+  if (local.kind === 'chunked') {
+    const position = context > 0 ? ((context - 1) % local.slidingWindow) + 1 : 0;
+    return perLayer * (fullAttentionLayers(m) * context + local.slidingLayers * position);
+  }
+  return perLayer * (fullAttentionLayers(m) * context + local.slidingLayers * Math.min(context, local.slidingWindow));
 }
 
 /** Causal prefill attention FLOPs. For a full layer this is the existing 2·L·n²·H·d
-    approximation; a sliding layer keeps that full-prefix approximation until its window fills,
-    then adds `window` positions per later token (n·w). */
+    approximation. Sliding layers keep that full-prefix approximation until their window fills,
+    then add `window` positions per later token (n·w). Chunked layers use exact first-order chunk
+    pairs (⌊n/chunk⌋·chunk² + (n mod chunk)²). Hybrid models scale only full-attention pairs
+    quadratically and recurrent updates linearly; DSA caps main pairs at top-k and adds the
+    indexer's full-prefix pairs. */
 export function prefillAttnFlops(m: Model, tokens: number) {
+  if (m.sparseAttention) {
+    const s = m.sparseAttention;
+    const mainPairs = tokens <= s.topK ? tokens * tokens : tokens * s.topK;
+    const main = 2 * m.layers * m.heads * m.headDim * mainPairs;
+    const indexer = m.layers * s.indexerHeads * s.indexerHeadDim * tokens * tokens;
+    return main + indexer;
+  }
+  if (m.recurrentAttention) {
+    const r = m.recurrentAttention;
+    return 2 * m.heads * m.headDim * r.fullLayers * tokens * tokens + r.layers * r.updateFlopsPerTokenPerLayer * tokens;
+  }
   if (m.attn === 'MLA' || !m.attentionPattern) return 2 * m.layers * tokens * tokens * m.heads * m.headDim;
   const perLayer = 2 * m.heads * m.headDim;
-  const w = m.attentionPattern.slidingWindow;
+  const local = m.attentionPattern;
+  const w = local.slidingWindow;
+  if (local.kind === 'chunked') {
+    const pairs = Math.floor(tokens / w) * w * w + (tokens % w) * (tokens % w);
+    return perLayer * (fullAttentionLayers(m) * tokens * tokens + local.slidingLayers * pairs);
+  }
   const slidingPairs = tokens <= w ? tokens * tokens : tokens * w;
-  return perLayer * (fullAttentionLayers(m) * tokens * tokens + m.attentionPattern.slidingLayers * slidingPairs);
+  return perLayer * (fullAttentionLayers(m) * tokens * tokens + local.slidingLayers * slidingPairs);
 }
 
 /** Bytes of weights a decode step must read: MoE batches touch more experts as B grows. */

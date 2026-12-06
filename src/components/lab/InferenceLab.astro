@@ -17,10 +17,27 @@
   const nearest = (arr: number[], v: number) => arr.reduce((a, x) => (Math.abs(x - v) < Math.abs(a - v) ? x : a), arr[0]);
   const modelGroup = (id: string) => {
     const m = getModel(id);
-    if (m.experts) return 'Mixture of experts & MLA';
+    if (m.experts) return 'MoE, MLA & hybrid';
     if (m.params < 20e9) return 'Small & local dense';
     if (m.params < 100e9) return 'Mid-size dense';
     return 'Large dense';
+  };
+  /** Human-readable attention description; Llama 4's 8K chunks are chunked, never sliding. */
+  const attentionLabel = (m: ReturnType<typeof getModel>) => {
+    const parts = [m.attn];
+    if (m.sparseAttention) parts.push(`DSA top-${m.sparseAttention.topK}`);
+    if (m.recurrentAttention) {
+      const r = m.recurrentAttention;
+      parts.push(`${r.fullLayers} full + ${r.layers} ${r.kind === 'mamba' ? 'Mamba' : 'Gated DeltaNet'} recurrent`);
+    }
+    if (m.attentionPattern) {
+      const p = m.attentionPattern;
+      const local = p.kind === 'chunked'
+        ? `${p.slidingWindow}-token chunked (not sliding)`
+        : `${p.slidingWindow}-token sliding`;
+      parts.push(`${p.slidingLayers}×${local} + ${m.layers - p.slidingLayers} full`);
+    }
+    return parts.join(' · ');
   };
 
   const KEYS = ['m', 'g', 'tp', 'w', 'kv', 'p', 'o', 'b', 's'] as const;
@@ -228,7 +245,7 @@
       const m = getModel(st.m);
       const gpu = getLabGPU(st.g, st.tp);
       const accel = getLabAccel(gpu.accelId)!;
-      const attn = `${m.attn}${m.attentionPattern ? ` · ${m.attentionPattern.slidingLayers}×${m.attentionPattern.slidingWindow}-token sliding + ${m.layers - m.attentionPattern.slidingLayers} full` : ''}`;
+      const attn = attentionLabel(m);
       h('b', { text: m.name }, modelInfo);
       h('span', { text: `${fmt.num(m.params)} total${m.experts ? ` / ${fmt.num(m.activeParams)} active` : ' dense'} · ${attn} · ${m.layers} layers · ${fmt.int(m.maxCtx)}-token context` }, modelInfo);
       const source = h('a', { href: m.source, target: '_blank', rel: 'noopener noreferrer', text: 'source config ↗' }, modelInfo);

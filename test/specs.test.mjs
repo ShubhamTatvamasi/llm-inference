@@ -406,6 +406,120 @@ describe('MODELS catalog', () => {
   });
 });
 
+describe('latest open-weight models', () => {
+  const NEW_IDS = [
+    'llama4-scout', 'llama4-maverick', 'gemma3-27b', 'deepseek-v32-exp',
+    'qwen3-next-80b-a3b', 'glm-46', 'minimax-m2', 'mistral-large-3',
+    'jamba-15-large', 'kimi-k2-thinking', 'qwen3-coder-480b-a35b',
+  ];
+  const scout = getModel('llama4-scout');
+  const maverick = getModel('llama4-maverick');
+  const gemma = getModel('gemma3-27b');
+  const dsa = getModel('deepseek-v32-exp');
+  const qwen = getModel('qwen3-next-80b-a3b');
+  const jamba = getModel('jamba-15-large');
+
+  test('catalog reaches 30 models and contains every new id', () => {
+    assert.ok(MODELS.length >= 30, `only ${MODELS.length} models`);
+    for (const id of NEW_IDS) assert.ok(getModel(id), `${id} is missing`);
+    assert.equal(getModel('llama4-scout').maxCtx, 10485760);
+    assert.equal(getModel('llama4-maverick').maxCtx, 1048576);
+    assert.equal(getModel('glm-46').maxCtx, 202752);
+    assert.equal(getModel('minimax-m2').experts.shared, undefined);
+  });
+
+  test('chunked, sliding and hybrid metadata agree with the layer counts', () => {
+    for (const m of [scout, maverick]) {
+      assert.equal(m.attentionPattern.kind, 'chunked');
+      assert.equal(m.attentionPattern.slidingWindow, 8192);
+      assert.equal(m.attentionPattern.slidingLayers, 36);
+      assert.equal(fullAttentionLayers(m), 12);
+      assert.equal(m.attentionPattern.slidingLayers + fullAttentionLayers(m), m.layers);
+    }
+    assert.equal(gemma.attentionPattern.kind, 'sliding');
+    assert.equal(gemma.attentionPattern.slidingWindow, 1024);
+    assert.equal(gemma.attentionPattern.slidingLayers, 52);
+    assert.equal(fullAttentionLayers(gemma), 10);
+    assert.equal(gemma.attentionPattern.slidingLayers + fullAttentionLayers(gemma), gemma.layers);
+
+    assert.equal(qwen.recurrentAttention.kind, 'gated-delta-net');
+    assert.equal(qwen.recurrentAttention.layers + qwen.recurrentAttention.fullLayers, qwen.layers);
+    assert.equal(qwen.recurrentAttention.layers, 36);
+    assert.equal(qwen.recurrentAttention.fullLayers, 12);
+    assert.equal(qwen.recurrentAttention.stateElemsPerLayer, 548864);
+    assert.equal(qwen.recurrentAttention.updateFlopsPerTokenPerLayer, 2097152);
+
+    assert.equal(jamba.recurrentAttention.kind, 'mamba');
+    assert.equal(jamba.recurrentAttention.layers + jamba.recurrentAttention.fullLayers, jamba.layers);
+    assert.equal(jamba.recurrentAttention.layers, 63);
+    assert.equal(jamba.recurrentAttention.fullLayers, 9);
+    assert.equal(jamba.recurrentAttention.stateElemsPerLayer, 311296);
+    assert.equal(jamba.recurrentAttention.updateFlopsPerTokenPerLayer, 1048576);
+
+    assert.deepEqual(dsa.sparseAttention, { topK: 2048, indexerHeads: 64, indexerHeadDim: 128 });
+  });
+
+  test('Gemma 3 27B mixes 52 sliding layers with 10 full layers exactly', () => {
+    const perLayerToken = 2 * gemma.kvHeads * gemma.headDim * 2;
+    assert.equal(kvBytesForContext(gemma, 2048, 2), perLayerToken * (10 * 2048 + 52 * 1024));
+  });
+
+  test('Llama 4 chunked decode uses the current chunk position, not a window', () => {
+    const perLayer = 4 * scout.heads * scout.headDim;
+    // At 8193 tokens the 36 chunked layers are one token into their next 8K chunk; 12 layers are full.
+    assert.equal(attnFlops(scout, 8193), perLayer * (12 * 8193 + 36 * 1));
+    assert.equal(attnFlops(scout, 8192), perLayer * (12 * 8192 + 36 * 8192));
+    assert.equal(attnFlops(scout, 1048576), perLayer * (12 * 1048576 + 36 * 8192));
+  });
+
+  test('Llama 4 chunked prefill uses exact first-order chunk pairs', () => {
+    const perLayer = 2 * scout.heads * scout.headDim;
+    const pairs = 8192 * 8192 + 808 * 808;
+    assert.equal(prefillAttnFlops(scout, 9000), perLayer * (12 * 9000 * 9000 + 36 * pairs));
+  });
+
+  test('Qwen3-Next hybrid KV is context-growing full layers plus fixed recurrent state', () => {
+    const perLayerToken = 2 * qwen.kvHeads * qwen.headDim * 2;
+    const fixedState = 36 * 548864 * 2;
+    assert.equal(kvBytesForContext(qwen, 2048, 2), perLayerToken * (12 * 2048) + fixedState);
+    assert.equal(kvBytesForContext(qwen, 0, 2), fixedState);
+    assert.equal(kvBytesForContext(qwen, 262144, 2), perLayerToken * (12 * 262144) + fixedState);
+    assert.ok(Number.isNaN(kvBytesForContext(qwen, -1, 2)));
+    assert.ok(Number.isNaN(kvBytesForContext(qwen, Infinity, 2)));
+    // The context-growing per-token bound uses only the 12 full layers.
+    assert.equal(kvBytesPerToken(qwen, 2), perLayerToken * 12);
+  });
+
+  test('Qwen3-Next recurrent update work is context-independent', () => {
+    const perLayerFullToken = 4 * qwen.heads * qwen.headDim;
+    const update = 36 * 2097152;
+    assert.equal(attnFlops(qwen, 1000), perLayerFullToken * 12 * 1000 + update);
+    assert.equal(attnFlops(qwen, 5000), perLayerFullToken * 12 * 5000 + update);
+    assert.equal(attnFlops(qwen, 5000) - attnFlops(qwen, 1000), perLayerFullToken * 12 * 4000);
+    assert.equal(prefillAttnFlops(qwen, 1000), 2 * qwen.heads * qwen.headDim * 12 * 1000 * 1000 + update * 1000);
+  });
+
+  test('Jamba fixed Mamba state plus 9 full layers matches the paper-scale KV', () => {
+    const perLayerToken = 2 * jamba.kvHeads * jamba.headDim * 2;
+    const fullKv = perLayerToken * 9 * 262144;
+    const fixedState = 63 * 311296 * 2;
+    assert.equal(kvBytesForContext(jamba, 262144, 2), fullKv + fixedState);
+    assert.ok(Math.abs((fullKv + fixedState) / 9e9 - 1) < 0.1, 'expected roughly the paper’s 9 GB KV claim');
+    assert.equal(attnFlops(jamba, 2048), 4 * jamba.heads * jamba.headDim * 9 * 2048 + 63 * 1048576);
+  });
+
+  test('DSA retains full MLA KV while capping only main-attention compute', () => {
+    assert.equal(kvBytesPerToken(dsa, 2), 61 * 576 * 2);
+    assert.equal(kvBytesForContext(dsa, 4096, 2), 61 * 576 * 2 * 4096);
+    const perCtx = 2 * dsa.layers * dsa.heads * (dsa.mlaDim + (dsa.mlaDim - 64));
+    const indexer = 2 * dsa.layers * 64 * 128;
+    assert.equal(attnFlops(dsa, 2048), perCtx * 2048 + indexer * 2048);
+    assert.equal(attnFlops(dsa, 2049), perCtx * 2048 + indexer * 2049);
+    assert.equal(attnFlops(dsa, 2049) - attnFlops(dsa, 2048), indexer, 'the indexer keeps growing past top-k');
+    assert.equal(prefillAttnFlops(dsa, 4096), 2 * dsa.layers * dsa.heads * dsa.headDim * 4096 * 2048 + dsa.layers * 64 * 128 * 4096 * 4096);
+  });
+});
+
 describe('Lab presets, exercises and share state', () => {
   const valid = (st) => {
     assert.ok(MODELS.some((m) => m.id === st.m), `${st.m} is not a model`);
