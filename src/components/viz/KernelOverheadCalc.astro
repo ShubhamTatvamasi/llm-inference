@@ -12,13 +12,12 @@
   const BATCHES = [1, 4, 16, 64, 256];
   const fillStyle = (c: string) => ({ style: `fill:${c}` });
 
-  // small model preset (local to this diagram) — where launch overhead hurts the most
-  const SMALL = { ...getModel('llama3-8b'), id: 'llama32-1b', name: 'Llama 3.2 1B', params: 1.24e9, activeParams: 1.24e9, layers: 16, hidden: 2048 };
-  const LIST = [SMALL, ...MODELS.filter((m) => m.params < 100e9)];
+  const LIST = MODELS.filter((m) => m.params < 100e9);
   const pick = (id: string) => LIST.find((m) => m.id === id) ?? getModel(id);
 
   mountAll('kernel-overhead', (root) => {
-    let model = SMALL;
+    // start on the smallest model — where launch overhead hurts the most
+    let model = getModel('llama32-1b');
     let gpu = getGPU('h100');
     let bi = 0, launchUs = 8;
     const b1 = ctrlBar(root);
