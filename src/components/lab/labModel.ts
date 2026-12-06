@@ -46,12 +46,13 @@ export function attnFlops(m: Model, context: number) {
 }
 
 /** Causal prefill attention FLOPs. For a full layer this is the existing 2·L·n²·H·d
-    approximation; a sliding layer attends to at most `window` prior positions. */
+    approximation; a sliding layer keeps that full-prefix approximation until its window fills,
+    then adds `window` positions per later token (n·w). */
 export function prefillAttnFlops(m: Model, tokens: number) {
   if (m.attn === 'MLA' || !m.attentionPattern) return 2 * m.layers * tokens * tokens * m.heads * m.headDim;
   const perLayer = 2 * m.heads * m.headDim;
   const w = m.attentionPattern.slidingWindow;
-  const slidingPairs = tokens <= w ? tokens * tokens : tokens * w - (w * (w - 1)) / 2;
+  const slidingPairs = tokens <= w ? tokens * tokens : tokens * w;
   return perLayer * (fullAttentionLayers(m) * tokens * tokens + m.attentionPattern.slidingLayers * slidingPairs);
 }
 

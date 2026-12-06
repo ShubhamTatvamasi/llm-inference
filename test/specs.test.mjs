@@ -5,7 +5,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { GPUS, getGPU } from '../src/data/gpus.ts';
-import { MODELS, contextError, getModel, kvBytesForContext, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
+import { MODELS, contextError, fullAttentionLayers, getModel, kvBytesForContext, kvBytesPerToken, kvBytesPerGpu, kvReplication } from '../src/data/hardware.ts';
 import { ACCELS } from '../src/data/accelerators.ts';
 import { decodeCeiling, isSram, placement, priceMid } from '../src/data/accelType.ts';
 import { attnFlops, attnFlopsPerCtx, peakFlops, prefillAttnFlops, touchedWeightBytes, evaluate, memory, decodeStep, linkPerDir } from '../src/components/lab/labModel.ts';
@@ -367,8 +367,28 @@ describe('MODELS catalog', () => {
     assert.ok(kvBytesForContext(gpt20, 256) < fullPerToken * 256);
     assert.equal(attnFlops(gpt20, 128), attnFlopsPerCtx(gpt20) * 128);
     assert.ok(attnFlops(gpt20, 256) < attnFlopsPerCtx(gpt20) * 256);
-    assert.ok(prefillAttnFlops(gpt20, 256) < 2 * gpt20.layers * 256 * 256 * gpt20.heads * gpt20.headDim);
     assert.equal(kvBytesForContext(deepseek, 100), kvBytesPerToken(deepseek, 2) * 100);
+  });
+
+  test('sliding prefill keeps the full-prefix convention and adds one window per later token', () => {
+    const w = gpt20.attentionPattern.slidingWindow;
+    const perLayer = 2 * gpt20.heads * gpt20.headDim;
+    const fullPrefix = (tokens) => perLayer * gpt20.layers * tokens * tokens;
+    const expected = (tokens) => perLayer * (
+      fullAttentionLayers(gpt20) * tokens * tokens
+      + gpt20.attentionPattern.slidingLayers * (tokens <= w ? tokens * tokens : tokens * w)
+    );
+
+    // The boundary is identical to the full-attention formula: all layers still fit in the window.
+    assert.equal(prefillAttnFlops(gpt20, 128), fullPrefix(128));
+    assert.equal(prefillAttnFlops(gpt20, 128), perLayer * gpt20.layers * 128 * 128);
+
+    // At 129 the first 128 tokens keep the full-prefix approximation and token 129 adds a
+    // 128-token window: 128² + 128, not 129·128 − 128·127/2.
+    assert.equal(prefillAttnFlops(gpt20, 129), expected(129));
+    assert.equal(expected(129), perLayer * (fullAttentionLayers(gpt20) * 129 * 129 + gpt20.attentionPattern.slidingLayers * (128 * 128 + 128)));
+    assert.equal(prefillAttnFlops(gpt20, 256), expected(256));
+    assert.ok(prefillAttnFlops(gpt20, 256) < fullPrefix(256));
   });
 
   test('new MoE and MLA architectures use the configured dimensions', () => {
