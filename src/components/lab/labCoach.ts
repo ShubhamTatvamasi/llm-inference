@@ -148,6 +148,12 @@ export function suggest(st: St, max = 4): Suggestion[] {
       const s = mk(`${named(ms[i], a)} + ${named(ms[j], b)}`, ms[i].ch, b); if (s) found.push(s);
     }
   }
+  // With an OK but unpriced setup there is no cost to improve, so a change has to raise total
+  // throughput by at least 3% instead. That is the performance counterpart of the priced 3% rule.
+  const improves = (s: Suggestion) =>
+    !cur.ok || (priced
+      ? Number.isFinite(s.cost) && s.cost < cur.cost * 0.97
+      : Number.isFinite(s.dTotal) && s.dTotal >= 0.03);
   // the cheapest other *priced* GPU, at a TP supported by that hardware and its own best batch
   let alt: Suggestion | null = null;
   for (const option of LAB_GPUS) {
@@ -157,15 +163,15 @@ export function suggest(st: St, max = 4): Suggestion[] {
     const b = summarize(base).ok ? st.b : bestBatch(base);
     if (!b) continue;
     const s = mk(`Switch to ${tp}× ${option.name}${b !== st.b ? ` at batch ${b}` : ''}`, 'gpu', { ...base, b });
-    if (s && Number.isFinite(s.cost) && (!alt || s.cost < alt.cost)) alt = s;
+    if (s && Number.isFinite(s.cost) && improves(s) && (!alt || s.cost < alt.cost)) alt = s;
   }
   // knob changes first (cheapest first when cost exists); the hardware switch is a bigger decision
   const seen = new Set<string>();
   const knobs = found
-    .filter((s) => !cur.ok || !priced || (Number.isFinite(s.cost) && s.cost < cur.cost * 0.97))
+    .filter(improves)
     .sort((a, b) => (Number.isFinite(a.cost) && Number.isFinite(b.cost) ? a.cost - b.cost : summarize(b.st).total - summarize(a.st).total))
     .filter((s) => { const k = JSON.stringify(s.st); if (seen.has(k)) return false; seen.add(k); return true; });
-  const hw = alt && (!cur.ok || !priced || alt.cost < cur.cost * 0.97) ? [alt] : [];
+  const hw = alt ? [alt] : [];
   return [...knobs.slice(0, max - hw.length), ...hw];
 }
 

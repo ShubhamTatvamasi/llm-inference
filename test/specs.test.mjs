@@ -426,6 +426,23 @@ describe('Lab presets, exercises and share state', () => {
     assert.equal(normalizeState({ ...DEFAULT, g: 'not-a-gpu', m: 'not-a-model' }).g, DEFAULT.g);
   });
 
+  test('unpriced presets only suggest moves that raise total throughput by at least 3%', () => {
+    const preset = PRESETS.find((p) => p.st.m === 'kimi-k2');
+    assert.ok(preset, 'Rack-scale MLA Kimi preset must exist');
+    const cur = summarize(preset.st);
+    assert.ok(cur.ok, 'the Kimi preset is a working setup');
+    assert.ok(Number.isNaN(cur.cost), 'GB200 has no catalogue hourly price');
+
+    const choices = suggest(preset.st, 10);
+    assert.ok(choices.length > 0, 'the Kimi preset should still offer throughput wins');
+    assert.ok(summarize({ ...preset.st, tp: 8 }).total < cur.total, 'the 8× GPU move is slower');
+    assert.ok(!choices.some((s) => s.label === '8× GPUs'), 'a move that lowers total throughput must not be suggested');
+    for (const s of choices.filter((x) => x.ch !== 'gpu')) {
+      assert.ok(Number.isFinite(s.dTotal) && s.dTotal >= 0.03, `${s.label} must improve total throughput by at least 3%`);
+      assert.ok(summarize(s.st).total >= cur.total * 1.03, `${s.label} must beat the current total throughput`);
+    }
+  });
+
   test('every exercise has a reachable solution at its fixed workload', () => {
     const solutions = {
       fit: { w: 'int4', tp: 2 },

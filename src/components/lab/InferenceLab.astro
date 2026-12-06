@@ -316,9 +316,15 @@
       clear(coach);
       const list = suggest(st);
       const head = h('div', { class: 'lab-k' }, coach);
-      head.textContent = sum.ok ? 'What would lower the cost' : !sum.fits ? 'What would make it fit' : sum.over ? 'What would fit every request' : 'What would meet your target';
+      const priced = Number.isFinite(sum.cost);
+      head.textContent = sum.ok
+        ? priced ? 'What would lower the cost' : 'What would improve performance'
+        : !sum.fits ? 'What would make it fit' : sum.over ? 'What would fit every request' : 'What would meet your target';
       if (!list.length) {
-        h('span', { class: 'lab-note', text: sum.ok ? 'No single change makes this more than 3% cheaper while keeping your target. This setup is well tuned.' : 'No one or two changes fix this. Try a smaller model, a shorter context or a larger GPU.' }, coach);
+        const tuned = priced
+          ? 'No single change makes this more than 3% cheaper while keeping your target. This setup is well tuned.'
+          : 'No single change raises total throughput by more than 3% while keeping your target. This setup is well tuned.';
+        h('span', { class: 'lab-note', text: sum.ok ? tuned : 'No one or two changes fix this. Try a smaller model, a shorter context or a larger GPU.' }, coach);
         return;
       }
       const pct = (d: number) => `${d > 0 ? '+' : '−'}${Math.abs(d * 100).toFixed(0)}%`;
